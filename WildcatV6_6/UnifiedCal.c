@@ -21,8 +21,17 @@ int CalNative_Threshold(int display,int ypos,int zero,unsigned gain,int adc_offs
     if(raw>255)raw=255;
     return raw;
 }
-int CalNative_Correct(int raw_minus_offset,int ypos,int zero,unsigned gain)
-{ return ypos+Rounded((int64_t)gain*(raw_minus_offset+zero-ypos),1024); }
+int CalNative_Correct(int sample,int ypos,int zero,unsigned gain)
+{ return ypos+CalNative_RoundQ10(CalNative_DeltaQ10(sample,ypos-zero,gain)); }
+int32_t CalNative_Voltage(int64_t delta_q10,uint32_t scale,unsigned count)
+{
+    int64_t voltage=delta_q10*scale, divisor=(int64_t)count*1024;
+    if(!divisor)return 0;
+    voltage=(voltage+(voltage<0?-divisor/2:divisor/2))/divisor;
+    if(voltage>INT32_MAX)return INT32_MAX;
+    if(voltage<-INT32_MAX)return -INT32_MAX;
+    return (int32_t)voltage;
+}
 int CalNative_Gain(int32_t zero,int32_t high,int32_t reference,uint32_t scale,uint16_t *gain)
 {
     int32_t delta=high-zero;int g;
@@ -45,53 +54,104 @@ void UnifiedCal_Init(UnifiedCal *s,int adc_offset,int ppm,const uint32_t scale[8
 }
 static void Fail(UnifiedCal *s,CalStage retry,unsigned error)
 { s->retry=retry;s->error=error;s->stage=error==1?CAL_CANCELLED:CAL_ERROR; }
-/* Called only outside FIFO reads. The filter consumes sequence changes, never
- * repeated DR reads. Confirmation yields to timer/key IRQs, polls K4 each turn,
- * and is bounded to 3 s even if ADC3 stops. No supply baseline is rolled. */
+static unsigned SupplyOutside(unsigned mv,unsigned baseline)
+{
+    return baseline && (mv>baseline+CAL_SUPPLY_DRIFT_MV || mv+CAL_SUPPLY_DRIFT_MV<baseline);
+}
+static unsigned SupplyMedian(const uint16_t *window)
+{
+    uint16_t sorted[CAL_SUPPLY_WINDOW];unsigned i;
+    for(i=0;i<CAL_SUPPLY_WINDOW;++i){
+        unsigned j=i;uint16_t mv=window[i];
+        while(j && sorted[j-1]>mv){sorted[j]=sorted[j-1];--j;}
+        sorted[j]=mv;
+    }
+    return sorted[CAL_SUPPLY_WINDOW/2];
+}
+/* Replay only ADC3 conversions actually retained by the ISR, in time order.
+ * A gap beyond the retained history or a stopped ADC reboots confirmation. */
+static void SupplyUpdate(CalSupply *f,const CalSupplySample *v,unsigned baseline)
+{
+    unsigned n,i;
+    if(f->usb_valid && f->usb!=v->usb){f->fault=CAL_SUPPLY_USB;return;}
+    if(!v->count || (uint32_t)(v->now-v->stamp)>CAL_SUPPLY_AGE){
+        f->reason=CAL_SUPPLY_STALE;return;
+    }
+    n=v->sequence-f->sequence;
+    if(v->restart!=f->restart || n>v->count){
+        f->have=f->absolute_count=f->drift_count=0;
+        ++f->disturbance;n=v->count;f->restart=v->restart;
+    }
+    if(!n)return;
+    f->sequence=v->sequence;
+    for(i=v->count-n;i<v->count;++i){
+        unsigned mv=v->samples[i],j,bad=mv<2800 || mv>5200;
+        f->latest_mv=(uint16_t)mv;
+        if(f->have==CAL_SUPPLY_WINDOW){
+            for(j=0;j<CAL_SUPPLY_WINDOW-1;++j)f->window[j]=f->window[j+1];
+            --f->have;
+        }
+        f->window[f->have++]=(uint16_t)mv;
+        if(!bad)f->absolute_count=0;
+        else if(f->absolute_count<2)++f->absolute_count;
+        if(f->have==CAL_SUPPLY_WINDOW){
+            f->current_mv=(uint16_t)SupplyMedian(f->window);
+            if(!SupplyOutside(f->current_mv,baseline))f->drift_count=0;
+            else if(f->drift_count<3)++f->drift_count;
+        }
+        /* A connection change outranks voltage faults, and the absolute
+         * guard outranks phase drift when replaying overlapping failures. */
+        if(f->absolute_count==2)f->fault=CAL_SUPPLY_ABSOLUTE;
+        else if(!f->fault && f->drift_count==3)f->fault=CAL_SUPPLY_DRIFT;
+        if(bad || SupplyOutside(mv,baseline?baseline:f->current_mv) || f->drift_count){
+            ++f->disturbance;++f->rejected;f->reason=CAL_SUPPLY_TRANSIENT;
+        }else f->reason=CAL_SUPPLY_OK;
+    }
+}
+void UnifiedCal_SupplyIdle(UnifiedCal *s,const CalSupplySample *v)
+{
+    unsigned baseline=s->stage<=CAL_GROUND?s->supply.zero_mv:s->supply.ref_mv;
+    if(s->stage<=CAL_SAVE)SupplyUpdate(&s->supply,v,baseline);
+}
+/* Only ADC3 sequence changes yield a vote. DWT bounds the normal wait;
+ * the poll cap also terminates if the cycle counter itself stops. */
 static int Supply(UnifiedCal *s,const CalOps *ops,CalStage phase,int new_sample)
 {
-    CalSupply *f=&s->supply;CalSupplySample v;uint32_t started=0,sequence=f->sequence;unsigned first=1;
-    uint32_t baseline=phase==CAL_GROUND?f->zero_mv:f->ref_mv;
-    for(;;) {
-        unsigned reason=CAL_SUPPLY_OK;int fresh;
+    CalSupply *f=&s->supply;CalSupplySample v;
+    unsigned baseline=phase==CAL_GROUND?f->zero_mv:f->ref_mv;
+    uint32_t started=0,sequence=f->sequence,polls=0;
+    for(;;){
         if(ops->supply(ops->user,&v)<0){Fail(s,phase,1);return 0;}
-        if(first){started=v.now;first=0;}
-        fresh=v.sequence && (uint32_t)(v.now-v.stamp)<=108000000u;
-        if(fresh && v.sequence!=f->sequence) {
-            f->sequence=v.sequence;f->stamp=v.stamp;
-            if(f->usb_valid && f->usb!=v.usb)reason=CAL_SUPPLY_USB;
-            else if(v.mv<2800 || v.mv>5200)reason=CAL_SUPPLY_ABSOLUTE;
-            else if(baseline && ((int32_t)v.mv-(int32_t)baseline>CAL_SUPPLY_DRIFT_MV ||
-                (int32_t)baseline-(int32_t)v.mv>CAL_SUPPLY_DRIFT_MV))reason=CAL_SUPPLY_DRIFT;
-            if(reason==CAL_SUPPLY_USB){f->reason=reason;break;}
-            if(reason) {
-                if(f->bad==reason){f->current_mv=v.mv;f->reason=reason;break;}
-                f->bad=reason;f->reason=CAL_SUPPLY_TRANSIENT;++f->rejected;
-            } else {
-                /* Two real conversions bootstrap a phase; thereafter one
-                 * good conversion clears an isolated outlier. */
-                if(f->have && (v.mv>f->previous_mv?v.mv-f->previous_mv:f->previous_mv-v.mv)<=CAL_SUPPLY_DRIFT_MV)
-                    f->have=2;
-                else f->have=1;
-                f->previous_mv=v.mv;f->current_mv=v.mv;f->bad=0;f->reason=CAL_SUPPLY_OK;
-                if(!f->usb_valid){f->usb=v.usb;f->usb_valid=1;}
-            }
+        if(!polls++)started=v.now;
+        SupplyUpdate(f,&v,baseline);
+        if(f->fault){f->reason=f->fault;break;}
+        if(f->have==CAL_SUPPLY_WINDOW && f->reason==CAL_SUPPLY_OK &&
+           (!new_sample || sequence!=f->sequence)){
+            f->usb=v.usb;f->usb_valid=1;return 1;
         }
-        if(fresh && !f->bad && f->have==2 && f->sequence==v.sequence &&
-           (!new_sample || sequence!=f->sequence))return 1;
-        if((uint32_t)(v.now-started)>=216000000u){f->reason=CAL_SUPPLY_STALE;break;}
+        if((uint32_t)(v.now-started)>=CAL_SUPPLY_TIMEOUT || polls==8000000u){
+            if(f->reason!=CAL_SUPPLY_TRANSIENT)f->reason=CAL_SUPPLY_STALE;
+            break;
+        }
     }
     Fail(s,phase,14);return 0;
 }
 static int Capture(UnifiedCal *s,const CalOps *ops,unsigned path,unsigned a,unsigned b,CalMean *m,CalStage retry)
 {
-    int result;
+    unsigned attempt;
     if(!Supply(s,ops,retry,0))return 0;
-    memset(m,0,sizeof(*m));result=ops->capture(ops->user,s->range,path,a,b,m);
-    s->capture_mean=*m;s->capture_path=path;s->capture_commands[0]=a;s->capture_commands[1]=b;
-    if(result<=0){Fail(s,retry,result==-1?1:result==CAL_CAPTURE_UNSTABLE?12:result==CAL_CAPTURE_CLIPPED?3:2);return 0;}
-    if(!CalMean_Valid(m)){Fail(s,retry,3);return 0;}
-    return Supply(s,ops,retry,0);
+    for(attempt=0;attempt<2;++attempt){
+        uint32_t interval=s->supply.disturbance;int result;
+        memset(m,0,sizeof(*m));result=ops->capture(ops->user,s->range,path,a,b,m);
+        s->capture_mean=*m;s->capture_path=path;s->capture_commands[0]=a;s->capture_commands[1]=b;
+        if(result==-1){Fail(s,retry,1);return 0;}
+        if(!Supply(s,ops,retry,0))return 0;
+        if(interval!=s->supply.disturbance)continue;
+        if(result<=0){Fail(s,retry,result==CAL_CAPTURE_UNSTABLE?12:result==CAL_CAPTURE_CLIPPED?3:2);return 0;}
+        if(!CalMean_Valid(m)){Fail(s,retry,3);return 0;}
+        return 1;
+    }
+    s->supply.reason=CAL_SUPPLY_TRANSIENT;Fail(s,retry,14);return 0;
 }
 static int Magnitude(int32_t value) { return value<0?-value:value; }
 /* Record both phases before deciding which one failed. Diagnostics do not
@@ -466,7 +526,7 @@ void UnifiedCal_Step(UnifiedCal *s,CalKey key,const CalOps *ops)
 {
     if(s->stage==CAL_DONE || s->stage==CAL_CANCELLED)return;
     if(key==CAL_CANCEL){s->stage=CAL_CANCELLED;return;}
-    if(s->stage==CAL_ERROR) {if(key==CAL_OK){s->stage=s->retry;s->error=0;}return;}
+    if(s->stage==CAL_ERROR) {if(key==CAL_OK){s->stage=s->retry;s->error=0;s->supply.fault=0;}return;}
     if(s->stage==CAL_CLOCK) {
         if(key==CAL_UP && s->ppm<999)++s->ppm;
         if(key==CAL_DOWN && s->ppm>-999)--s->ppm;
@@ -498,7 +558,7 @@ void UnifiedCal_Step(UnifiedCal *s,CalKey key,const CalOps *ops)
         unsigned profile=key==CAL_CHARGER;Scope144Cal *dest=profile?s->bank.high:s->bank.range;
         uint32_t previous_battery=s->bank.battery[profile];
         if(!Supply(s,ops,CAL_SAVE,1))return;
-        s->battery=s->supply.current_mv;
+        s->battery=s->supply.latest_mv;
         memcpy(s->rollback144,dest,sizeof(s->rollback144));
         if(s->include144)memcpy(dest,s->pending144,sizeof(s->pending144));else memset(dest,0,sizeof(s->pending144));
         s->bank.battery[profile]=s->battery;

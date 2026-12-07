@@ -204,10 +204,10 @@ static int WriteCsv(const Scope144Cal *cal,const int32_t *q10,const uint16_t *pa
 {
     char name[12]="I144000 CSV",line[80]; u16 cluster[3]; u32 directory[1];
     unsigned i,used=0,total=0; u8 error;
-    const char *header="# Wildcat V6.6; FPGA W1.2; nominal 144000000 Sa/s; B->A; microvolts at probe tip\r\n"
+    const char *header="# Wildcat V6.6.1; FPGA W1.2; nominal 144000000 Sa/s; B->A; microvolts at probe tip\r\n"
         "# t=0 is first valid sample; calibration is serial/range/FPGA bound\r\n";
     if(frame && frame->capture.sample_phase==CAPTURE_PHASE_A_B)
-        header="# Wildcat V6.6; FPGA W1.2; nominal 144000000 Sa/s; A->B; microvolts at probe tip\r\n"
+        header="# Wildcat V6.6.1; FPGA W1.2; nominal 144000000 Sa/s; A->B; microvolts at probe tip\r\n"
             "# t=0 is first valid sample; calibration is serial/range/FPGA bound\r\n";
     if(!Scope144_Valid(cal) || (frame?!Frame144_Valid(frame):(!q10 || !pairs)) || range>=8 || base>=3 || number>999 || (factor!=1 && factor!=-1 && factor!=10 && factor!=-10)) return VER_ERR;
     if(Generator_SecBusy())return UI_FILE_BUSY;

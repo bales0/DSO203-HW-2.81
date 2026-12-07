@@ -17,7 +17,11 @@ static int protect_normal;static unsigned last_path;
 static CalNative ground_snapshot[2];static uint16_t ground_y[8][4];
 static uint32_t battery_value=3700;
 static unsigned battery_checks,battery_change_at;static int battery_change;
-static uint64_t supply_ms;static uint32_t supply_poll_ms=1000,supply_sequence,supply_mv,supply_stamp;
+static uint64_t supply_ms,supply_next_ms;
+static uint32_t supply_poll_ms=1000,supply_sequence,supply_stamp,supply_restart;
+static uint16_t supply_window[CAL_SUPPLY_WINDOW];static unsigned supply_count;
+static unsigned supply_capture_first,supply_capture_repeat,supply_capture_range;
+static unsigned supply_pulse_at,supply_pulse_count,supply_pulse_mv,supply_cancel_at;
 static unsigned supply_usb,supply_stop,supply_cancel,supply_transient,supply_mode,supply_freeze_after;
 static const uint32_t scale[8]={2000,4000,8000,20000,40000,80000,200000,400000};
 #define CHECK(x) do{++checks;if(!(x)){fprintf(stderr,"FAIL %d: %s stage=%u error=%u range=%u cmds=%u/%u raw=%ld/%ld\n",__LINE__,#x,state.stage,state.error,state.range,state.capture_commands[0],state.capture_commands[1],(long)state.capture_mean.a,(long)state.capture_mean.b);exit(1);}}while(0)
@@ -26,6 +30,15 @@ static int Capture(void *user,unsigned r,unsigned mode,unsigned ao,unsigned bo,C
     UnifiedCal *s=user;int32_t signal=s->stage==CAL_REFERENCE?s->reference/(int32_t)scale[r]:0;
     signal=signal*response_percent/100;
     CHECK(r<8);CHECK(mode<=1);CHECK(ao<=200 && bo<=200);++captures;
+    if(supply_capture_first && captures==supply_capture_first){
+        supply_capture_range=r;supply_capture_repeat=1;
+        supply_pulse_at=supply_sequence+1;supply_pulse_count=2;supply_pulse_mv=3650;
+        supply_ms+=2600;
+        return CAL_CAPTURE_UNSTABLE;
+    }
+    if(supply_capture_repeat==1 && captures==supply_capture_first+1){
+        CHECK(r==supply_capture_range);supply_capture_repeat=2;
+    }
     if(mode) {
         if(!last_path){memcpy(ground_snapshot,s->native,sizeof ground_snapshot);memcpy(ground_y,s->working_y,sizeof ground_y);}
         CHECK(!memcmp(ground_snapshot,s->native,sizeof ground_snapshot));CHECK(!memcmp(ground_y,s->working_y,sizeof ground_y));
@@ -65,15 +78,24 @@ static int Gen(void *user,int on){(void)user;CHECK(on==0);++generators;return 1;
 static int Battery(void *user,CalSupplySample *v)
 {
     (void)user;supply_ms+=supply_poll_ms;++battery_checks;
-    if(!supply_stop && (!supply_freeze_after || supply_sequence<supply_freeze_after) && (uint32_t)(supply_ms/1000+1)!=supply_sequence) {
-        supply_sequence=(uint32_t)(supply_ms/1000+1);supply_stamp=(uint32_t)(supply_ms*72000);
-        supply_mv=battery_value+(battery_change_at && captures>=battery_change_at?battery_change:0);
-        if(supply_transient && supply_sequence>=supply_transient){supply_mv+=400;supply_transient=0;}
-        if(supply_mode==1 && captures)supply_mv=state.stage==CAL_GROUND?3900:3800;
+    while(!supply_stop && (!supply_freeze_after || supply_sequence<supply_freeze_after) && supply_next_ms<=supply_ms){
+        unsigned mv,j;
+        ++supply_sequence;supply_stamp=(uint32_t)(supply_next_ms*72000);supply_next_ms+=1000;
+        mv=battery_value+(battery_change_at && captures>=battery_change_at?battery_change:0);
+        if(supply_transient && supply_sequence==supply_transient)mv+=400;
+        if(supply_pulse_count && (uint32_t)(supply_sequence-supply_pulse_at)<supply_pulse_count)
+            mv=supply_pulse_mv+20*(supply_sequence-supply_pulse_at);
+        if(supply_mode==1 && captures)mv=state.stage==CAL_GROUND?3800:3600;
+        if(supply_count==CAL_SUPPLY_WINDOW){
+            for(j=0;j<CAL_SUPPLY_WINDOW-1;++j)supply_window[j]=supply_window[j+1];
+            --supply_count;
+        }
+        supply_window[supply_count++]=(uint16_t)mv;
     }
-    v->mv=supply_mv;v->sequence=supply_sequence;v->stamp=supply_stamp;
-    v->now=(uint32_t)(supply_ms*72000);v->usb=supply_usb;
-    return supply_cancel?-1:1;
+    v->sequence=supply_sequence;v->stamp=supply_stamp;v->restart=supply_restart;v->count=(uint8_t)supply_count;
+    memcpy(v->samples,supply_window,sizeof supply_window);
+    v->now=(uint32_t)(supply_ms*72000);v->usb=(uint8_t)supply_usb;
+    return supply_cancel || (supply_cancel_at && battery_checks>=supply_cancel_at)?-1:1;
 }
 static int Save(void *user,UnifiedCal *s,int high)
 {
@@ -83,7 +105,9 @@ static int Save(void *user,UnifiedCal *s,int high)
 static CalOps ops={&state,Capture,Gen,Battery,Save,0};
 static void Init(int interlace)
 {
-    supply_ms=0;supply_poll_ms=1000;supply_sequence=supply_mv=supply_stamp=0;
+    supply_ms=0;supply_next_ms=1000;supply_poll_ms=1000;supply_sequence=supply_stamp=supply_restart=supply_count=0;
+    supply_capture_first=supply_capture_repeat=supply_capture_range=supply_pulse_at=supply_pulse_count=supply_pulse_mv=supply_cancel_at=0;
+    memset(supply_window,0,sizeof supply_window);
     supply_usb=supply_stop=supply_cancel=supply_transient=supply_mode=supply_freeze_after=0;
     battery_checks=battery_change_at=0;battery_change=0;robust_capture=0;bad_upper=upper_visits=0;captures=writes=generators=fail_capture=clip_capture=save_fail=0;response_percent=100;missing_b=curve=initial_bias=unstable=0;cancel_capture=0;capture_status=flat_b=0;route_slope=route_error=route_drift=a_route_error=0;route_percent=100;route_offset=8;path_calls=normal_calls=last_path=0;protect_normal=0;battery_value=3700;
     UnifiedCal_Init(&state,54,0,scale,interlace,0);
@@ -784,10 +808,10 @@ static void SupplyTests(void)
     }
     for(p=0;p<2;++p) {
         Init(1);supply_poll_ms=100;battery_value=4000;supply_mode=1;Ground();
-        CHECK(state.supply.zero_mv==4000 && state.supply.ref_mv==3900);
+        CHECK(state.supply.zero_mv==4000 && state.supply.ref_mv==3800);
         References();UnifiedCal_Step(&state,p?CAL_CHARGER:CAL_OK,&ops);
-        CHECK(state.stage==CAL_DONE && state.battery==3800 && state.bank.battery[p]==3800);
-        CHECK(state.supply.zero_mv==4000 && state.supply.ref_mv==3900 && charger==p);
+        CHECK(state.stage==CAL_DONE && state.battery==3600 && state.bank.battery[p]==3600);
+        CHECK(state.supply.zero_mv==4000 && state.supply.ref_mv==3800 && charger==p);
     }
     for(n=0;n<4;++n) {
         static const uint32_t values[]={2799,2800,5200,5201};
@@ -798,14 +822,15 @@ static void SupplyTests(void)
     }
     /* A repeated DR cannot confirm an outlier. Only the following one-second
      * conversion may accept its recovery or establish a sustained fault. */
-    Init(1);supply_poll_ms=10;supply_transient=4;Ground();References();
+    Init(1);supply_poll_ms=10;Ground();supply_transient=supply_sequence+1;
+    supply_ms+=1000;References();
     CHECK(state.supply.rejected && !state.error);UnifiedCal_Step(&state,CAL_OK,&ops);
     CHECK(state.stage==CAL_DONE);
     Init(1);supply_poll_ms=100;Ground();supply_stop=1;supply_ms+=2000;
     UnifiedCal_Step(&state,CAL_OK,&ops);
     CHECK(state.error==14 && state.supply.reason==CAL_SUPPLY_STALE && !writes);
     {uint32_t z=state.supply.zero_mv,r=state.supply.ref_mv;
-        supply_stop=0;UnifiedCal_Step(&state,CAL_OK,&ops);UnifiedCal_Step(&state,CAL_OK,&ops);
+        supply_stop=0;++supply_restart;supply_count=0;supply_next_ms=supply_ms+1000;UnifiedCal_Step(&state,CAL_OK,&ops);UnifiedCal_Step(&state,CAL_OK,&ops);
         CHECK(state.stage==CAL_REFERENCE && state.complete==1 && state.supply.zero_mv==z && state.supply.ref_mv==r);
     }
     Init(1);supply_poll_ms=10;Ground();battery_value=3499;supply_freeze_after=supply_sequence+1;
@@ -827,13 +852,44 @@ static void SupplyTests(void)
     CHECK(state.error==14 && state.supply.reason==CAL_SUPPLY_USB && !writes);
     Init(1);Ground();supply_cancel=1;UnifiedCal_Step(&state,CAL_OK,&ops);
     CHECK(state.stage==CAL_CANCELLED && !writes);
-    Init(1);supply_ms=UINT32_MAX/72000u-2000;supply_poll_ms=100;Ground();References();
+    Init(1);supply_ms=UINT32_MAX/72000u-2000;supply_next_ms=supply_ms+1000;supply_poll_ms=100;Ground();References();
     UnifiedCal_Step(&state,CAL_OK,&ops);CHECK(state.stage==CAL_DONE);
     /* Failed ZERO retry cannot rebase away drift. */
     Init(1);fail_capture=1;UnifiedCal_Step(&state,CAL_OK,&ops);UnifiedCal_Step(&state,CAL_OK,&ops);
     CHECK(state.stage==CAL_ERROR && state.supply.zero_mv==3700);fail_capture=0;battery_value=3499;
     UnifiedCal_Step(&state,CAL_OK,&ops);UnifiedCal_Step(&state,CAL_OK,&ops);
     CHECK(state.error==14 && state.supply.zero_mv==3700);
+    /* Two one-second dips below the drift limit and a recovery. The point
+     * overlapping them is discarded once, including a coincident A/B reject. */
+    Init(1);supply_poll_ms=100;battery_value=3900;Ground();
+    supply_capture_first=captures+1;References();
+    CHECK(supply_capture_repeat==2 && captures==281 && state.supply.rejected>=2);
+    battery_value=3890;UnifiedCal_Step(&state,CAL_OK,&ops);
+    CHECK(state.stage==CAL_DONE && state.battery==3890 && state.bank.battery[0]==3890);
+    /* Feed the retained conversion history at idle, including sequence wrap.
+     * Five real inputs produce three out-of-band votes, not five polls. */
+    {CalSupplySample v={0};unsigned j;
+     Init(1);state.stage=CAL_REFERENCE;state.supply.ref_mv=3900;
+     v.sequence=UINT32_MAX-1;v.count=5;
+     for(j=0;j<5;++j)v.samples[j]=3900;
+     UnifiedCal_SupplyIdle(&state,&v);CHECK(state.supply.current_mv==3900 && !state.supply.fault);
+     for(j=1;j<=5;++j){
+         unsigned k;for(k=0;k<4;++k)v.samples[k]=v.samples[k+1];v.samples[4]=3699;
+         ++v.sequence;v.now+=72000000u;v.stamp=v.now;
+         UnifiedCal_SupplyIdle(&state,&v);
+         CHECK(state.supply.drift_count==(j>=3?j-2:0));
+         CHECK(state.supply.fault==(j==5?CAL_SUPPLY_DRIFT:0));
+         UnifiedCal_SupplyIdle(&state,&v);CHECK(state.supply.drift_count==(j>=3?j-2:0));
+     }
+     state.supply.fault=0;v.sequence+=8;
+     for(j=0;j<5;++j)v.samples[j]=3900;
+     UnifiedCal_SupplyIdle(&state,&v);CHECK(state.supply.current_mv==3900 && !state.supply.drift_count);
+    }
+    Init(1);supply_poll_ms=100;supply_cancel_at=5;
+    UnifiedCal_Step(&state,CAL_OK,&ops);UnifiedCal_Step(&state,CAL_OK,&ops);
+    CHECK(state.stage==CAL_CANCELLED && !captures);
+    Init(1);Ground();References();supply_stop=1;supply_cancel_at=battery_checks+3;
+    UnifiedCal_Step(&state,CAL_OK,&ops);CHECK(state.stage==CAL_CANCELLED && !writes);
     puts("PASS supply: immutable ZERO/REF, saved current, real 1s sequence, duplicate/outlier/stale/USB/Cancel/wrap and +/-200 boundaries");
 }
 int main(void)

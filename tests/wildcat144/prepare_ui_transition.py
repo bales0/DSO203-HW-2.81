@@ -188,7 +188,7 @@ body+='int Test_NormalXpos(int direction) {if(direction<0){\n'+xpos[0]+'\n}else{
 # Values are irrelevant to this metadata test; the FIFO and control flow are
 # real extracted production functions, without running the display/meters.
 flow=headers+'#include "NativeWindow.h"\nu8 ADCoffset=40;\nextern u8 native_buffer_pending,BufferRestore,CalibrateMode,OsTransferCompleteFlag,SerialStatus;\n'
-flow+=process[process.index('static s16 native_command_y'):process.index('void Process144_ReleaseBuffer(')].replace(',native_delta_y[2]','')+'\n'
+flow+="static u8 native_hw_threshold[2];\n"+process[process.index('static s16 native_command_y'):process.index('void Process144_ReleaseBuffer(')].replace(',native_delta_y[2]','')+'\n'
 flow+=function(process,'Process144_NativePending')+'\n'
 start=process.index('static unsigned NativeViewFormat(void)')
 flow+=block(process,start)+'\n'+function(process,'NativeViewUnsupported')+'\n'
@@ -196,7 +196,7 @@ flow+=function(process,'Process_NativeOverview')+'\n'+function(process,'Process_
 flow+='extern u32 ReverseBitMask,BitMask;\n'
 flow+=block(process,process.index('void TransferFIFO(s16 i,u8 service)'))+'\n'
 start=process.index('  for(i=0; i <bag_max_buf; i++){',process.index('void Process(void)'))
-transfer=process[start:process.index('      V[A]=(DataBuf[i]&0xFF)-',start)]
+transfer=process[start:process.index('      if(!i){\n        analog_a=Process_NativeAnalog(0);',start)]
 interp=block(process,process.index('while(j > 0 )',start))
 start=process.index('NativeWindowInput window;',start)
 publish=process[start:process.index('NativeClipPublish(native_clip_good);',start)+len('NativeClipPublish(native_clip_good);')]
@@ -208,6 +208,12 @@ flow+='s16 view_origin; s32 Tmp=0;\n'
 flow+='k=((1024-TempKp1)*150+512)/1024+_X_posi.Value;view_origin=k;\n'
 flow+=transfer+'\nif(i>=k){\n'+interp+'\nj+=1024;V[A_]=V[A];V[B_]=V[B];OsA_=OsA;OsB_=OsB;}\n}\n'
 flow+=blank+'\n{'+publish+'}\n}\n'
+scope=(root/'WildcatV6_6/Scope144.c').read_text(encoding='latin1')
+flow+=block(scope,scope.index('static int32_t RoundRatio('))+'\n'
+flow+=function(scope,'CalNative_Interpolate')+'\n'
+flow+='extern u8 HoldOnNext,BailoutFlag;\nextern uc16 Wait[27];\n'
+flow+=block(process,process.index('void cleardatabuf(u8 service)   //')).replace('native_delta_y[0]=native_delta_y[1]=0;','')+'\n'+function(process,'NativeBlend')+'\n'+function(process,'NativeProfile')+'\n'
+flow+=function(process,'Process_NativeBattery')+'\n'
 (out/'native_overview_flow.c').write_text(flow,encoding='ascii')
 
 # The real post-key refresh must not turn a small XPOS move into a full bar.
@@ -290,17 +296,36 @@ normal_message=normal_message.replace('void Test_NormalFileMessage', 'extern con
 (out/'normal_file_message.c').write_text(normal_message,encoding='ascii')
 
 # Same production Normal hardware path as ARM, with BIOS mocked by the UI test.
-vertical=headers+'#include "Calibrat.h"\nstatic s16 native_command_y[2];\ns8 InterpolateS8(u8,s8,s8);\nu16 InterpolateU16(u8,u16,u16);\n'
+vertical=headers+'#include "Calibrat.h"\nstatic s16 native_command_y[2];\n'
 vertical+=function(process,'SetOffset').replace('void SetOffset(', 'void Test_NormalSetOffset(')+'\n'
+vertical+=function(process,'NativeBlend')+'\n'+function(process,'NativeProfile')+'\n'
 vertical+=function(process,'BatLevelCompensation').replace('void BatLevelCompensation(', 'void Test_NormalBattery(')+'\n'
-for signature in ['s8 InterpolateS8(', 'u16 InterpolateU16(']:
-    vertical+=block(process,process.index(signature,process.index('void BatLevelCompensation(void){')))+'\n'
 (out/'normal_vertical.c').write_text(vertical,encoding='ascii')
 
-vertical_offset=headers+'#include "Calibrat.h"\nextern u8 ADCoffset,LastA_Mid,LastB_Mid,FirstA_Mid,FirstB_Mid;\nextern s16 A_Posi,B_Posi;\n'
-# CSVdata has an s32 signature, so use the same brace extractor.
-vertical_offset+=block(files,files.index('s32 CSVdata(u8 Ch,u8 Inv,u16 i,u8 data){'))+'\n'
-vertical_offset+=block(process,process.index('s16 QParam(u8 Ch, u16 Position,u8 service){'))+'\n'
+vertical_offset=headers+'#include "Calibrat.h"\nextern u8 ADCoffset;\nextern s16 LastA_Mid,LastB_Mid,FirstA_Mid,FirstB_Mid;\nextern s16 A_Posi,B_Posi;\n'
+# Use the actual Normal conversions and the square-root used by the meter.
+vertical_offset+='#include "UnifiedCal.h"\n#include <limits.h>\n'
+unified=(root/'WildcatV6_6/UnifiedCal.c').read_text(encoding='latin1')
+func=(root/'WildcatV6_6/Function.c').read_text(encoding='latin1')
+for src,name in [(unified,'Rounded'),(unified,'CalNative_Uncorrect'),
+                 (unified,'CalNative_Threshold'),(unified,'CalNative_Correct'),(unified,'CalNative_Voltage'),
+                 (files,'CSVdata'),(process,'QParam'),(func,'Int_sqrt')]:
+    if name=='Int_sqrt':
+        start=src.index('u32 Int_sqrt(u32 n)')
+        vertical_offset+='u32 Int_sqrt(u32 n) '+block(src,src.index('*/',start)+2)+'\n'
+        continue
+    signature=re.search(r'^(?:static )?\w+ '+name+r'\([^;]*?\)\s*\{',src,re.M)
+    vertical_offset+=block(src,signature.start())+'\n'
+for src,name in [(menu,'NativeMeterVoltage'),(menu,'NativePulseTime'),
+                 (process,'NativeTriggerShift'),(main,'NativeAutoLevel')]:
+    signature=re.search(r'^static \w+ '+name+r'\([^;]*?\)\s*\{',src,re.M)
+    vertical_offset+=block(src,signature.start()).replace('static ', '',1)+'\n'
+# Pull the actual trace and OS conversions, separately from FIFO and interpolation.
+trace=process.index('          V[A]=CalNative_Correct(V[A],')
+trace_end=process.index('\n      if((Title[TRACK1][COUPLE]',trace)
+vertical_offset+='void Test_NormalTrace(s16 V[2],s16 *minimum,unsigned trace_gain_a,unsigned trace_gain_b){\n'
+vertical_offset+='s16 OsA=minimum[0],OsB=minimum[1];NativeAnalog analog_a=Process_NativeAnalog(0),analog_b=Process_NativeAnalog(1);\n'+process[trace:trace_end]
+vertical_offset+='minimum[0]=OsA;minimum[1]=OsB;\n}\n'
 (out/'normal_offset_export.c').write_text(vertical_offset,encoding='ascii')
 
 # Test the actual shared Normal marker glyphs/painter on the persistent LCD.

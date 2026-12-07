@@ -12,6 +12,9 @@
 /* Statistical capture window only; DAC pass/return drift stays at 1 ADC. */
 #define CAL_CAPTURE_WINDOW_SPAN_Q10 2048
 #define CAL_SUPPLY_DRIFT_MV 200
+#define CAL_SUPPLY_WINDOW 5u
+#define CAL_SUPPLY_AGE (2500u*72000u)
+#define CAL_SUPPLY_TIMEOUT (8000u*72000u)
 /* Model residual, NOT the three-block temporal stability limit. */
 #define CAL_144_POINT_TOLERANCE (2*1024)
 #define CAL_144_A_TOLERANCE (2*1024)
@@ -53,12 +56,19 @@ typedef struct {
 } CalDacDiagnostic;
 /* RAM-only supply state. Sequence identifies an actual completed ADC3
  * conversion; all timestamps are wrapping 72 MHz DWT cycles. */
-typedef struct { uint32_t mv,sequence,stamp,now;unsigned usb; } CalSupplySample;
+typedef struct {
+    uint32_t sequence,stamp,now,restart;
+    uint16_t samples[CAL_SUPPLY_WINDOW]; /* chronological, count <= WINDOW */
+    uint8_t count,usb;
+} CalSupplySample;
 typedef enum { CAL_SUPPLY_OK,CAL_SUPPLY_ABSOLUTE,CAL_SUPPLY_DRIFT,
     CAL_SUPPLY_STALE,CAL_SUPPLY_USB,CAL_SUPPLY_TRANSIENT } CalSupplyReason;
 typedef struct {
-    uint32_t zero_mv,ref_mv,current_mv,sequence,stamp,previous_mv;
-    unsigned have,bad,usb,usb_valid,rejected;CalSupplyReason reason;
+    uint32_t sequence,restart,disturbance;
+    uint16_t zero_mv,ref_mv,current_mv,latest_mv,rejected;
+    uint16_t window[CAL_SUPPLY_WINDOW];
+    uint8_t have,usb,usb_valid,absolute_count,drift_count;
+    uint8_t reason,fault;
 } CalSupply;
 typedef struct {
     CalStage stage,retry;unsigned range,include144,complete,error;
@@ -104,7 +114,14 @@ typedef struct {
 CalKey CalKey_Filter(CalKeyGate *,CalKey,unsigned pressed);
 int CalNative_Uncorrect(int display,int ypos,int zero,unsigned gain);
 int CalNative_Threshold(int display,int ypos,int zero,unsigned gain,int adc_offset,int inverted);
-int CalNative_Correct(int raw_minus_offset,int ypos,int zero,unsigned gain);
+/* Samples in the acquisition loop are signed ADC codes minus ADCoffset.
+ * If already reflected around their physical zero, use the same zero here. */
+static inline int32_t CalNative_DeltaQ10(int sample,int physical_zero,unsigned gain)
+{ return (sample-physical_zero)*(int32_t)gain; }
+static inline int CalNative_RoundQ10(int32_t delta)
+{ return (delta+(delta<0?-512:512))/1024; }
+int CalNative_Correct(int sample,int ypos,int zero,unsigned gain);
+int32_t CalNative_Voltage(int64_t delta_q10,uint32_t scale,unsigned count);
 int CalNative_Command(int adc_offset,int correction,int ypos);
 int CalNative_Points(int adc_offset,const int8_t zero[2],const int8_t correction[2],unsigned reference_steps,uint16_t ypos[4]);
 int CalNative_Gain(int32_t zero,int32_t high,int32_t reference,uint32_t scale,uint16_t *gain);
@@ -117,6 +134,7 @@ int WildcatCalibration_Preview(CalPreview *,unsigned,unsigned,unsigned,CalMean *
 /* -1 unavailable, 0 pending, 1 completed (including valid_mask == 0).
  * Mask/reasons refer to this same simultaneous record; display only. */
 int WildcatCalibration_PreviewDetailed(CalPreview *,unsigned,unsigned,unsigned,CalMean *);
+void UnifiedCal_SupplyIdle(UnifiedCal *,const CalSupplySample *);
 void UnifiedCal_Step(UnifiedCal *,CalKey,const CalOps *);
 /* Hardware adapter; calibration reuses the existing capture buffer. */
 int WildcatCalibration_Capture(unsigned,unsigned,unsigned,unsigned,CalMean *);

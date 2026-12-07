@@ -20,8 +20,13 @@
 #include <string.h>
 s16 PPM_Comp=0;
 u8 CalibrateMode=0;
+enum { CALIBRATION_SUPPLY_ACTIVE=2 };
 typedef struct { s8 zero[10],offset[10];u16 gain[10]; } NativeBank;
-typedef struct {uint32_t mv,sequence,stamp,ready;} CalSupplyLatch;
+typedef struct {
+    uint32_t sequence,stamp,restart;
+    uint16_t samples[CAL_SUPPLY_WINDOW];
+    uint8_t count;
+} CalSupplyLatch;
 typedef struct {
     /* Published values survive failed candidates/retry; no persistent fields.
      * 144 Z is B-A ADC, S is (DAC-A slope B/A - 1) in tenths of percent. */
@@ -424,7 +429,8 @@ static void Render(CalWorkspace *w,int full)
         } else if(s->error==14) {
             const CalSupply *f=&s->supply;char row[49]="Supply ";
             const char *reason=f->reason==CAL_SUPPLY_ABSOLUTE?"absolute limit":
-                f->reason==CAL_SUPPLY_DRIFT?"sustained drift":f->reason==CAL_SUPPLY_USB?"USB mode changed":"stale ADC3";
+                f->reason==CAL_SUPPLY_DRIFT?"sustained drift":f->reason==CAL_SUPPLY_USB?"USB mode changed":
+                f->reason==CAL_SUPPLY_TRANSIENT?"unstable ADC3":"stale ADC3";
             strcat(row,s->retry==CAL_GROUND?"ZERO":s->retry==CAL_SAVE?"SAVE":"DC REF");Line(222,row);
             Line(208,reason);DiagnosticFrame("SUPPLY VALIDATION (mV)");
             Value(164,"Range (0=all): ",s->range<8?s->range+1:0);Value(150,"ZERO baseline: ",f->zero_mv);
@@ -434,7 +440,7 @@ static void Render(CalWorkspace *w,int full)
             Line(80,"Allowed: 2800..5200 mV; drift +/-200");
         } else {
             Value(222,"Calibration error: ",s->error);
-            Line(208,s->error==10?"WPT save failed; original RAM restored":s->error==13?"144 DAC response invalid; check offset data":s->error==14?"Supply changed or outside 2800..5200 mV":"Capture/offset error; check inputs");
+            Line(208,s->error==10?"WPT save failed; original RAM restored":"Capture/offset error; check inputs");
         }
         Line(6,(s->error==11 || s->error==13) && s->capture_path && s->retry==CAL_GROUND?
             " K2 retry; K3 DAC test; K4 cancel":" K2 return to failed step; K4 cancel");
@@ -481,22 +487,34 @@ static int Generator(void *unused,int clock)
 void Calibrat_SupplyTick(void)
 {
     CalWorkspace *w=(void *)DataBuf;
-    volatile CalSupplyLatch *v=&w->supply_sample;uint32_t now=DWT_CYCLES;
+    volatile CalSupplyLatch *v=&w->supply_sample;uint32_t now;
+    /* Normal can set CalibrateMode=1 before DataBuf is initialized. */
+    if(CalibrateMode!=CALIBRATION_SUPPLY_ACTIVE)return;
+    now=DWT_CYCLES;
+    /* Expire before accepting EOC, also if TIM3 itself was delayed.
+     * Expiry remains sticky until a completed conversion refills the window. */
+    if(v->count && (uint32_t)(now-v->stamp)>CAL_SUPPLY_AGE){
+        v->count=0;++v->restart;
+    }
     if((*(volatile uint32_t *)0x40013c00u)&2u) {
-        v->mv=__Get(V_BATTERY);v->stamp=now;++v->sequence;v->ready=1;
-    } else if((uint32_t)(now-v->stamp)>108000000u)v->ready=0;
-    /* Expiry is sticky until another conversion. A full DWT wrap while
-     * idle must never make a stopped ADC look fresh again. */
+        unsigned i=v->count;
+        if(i==CAL_SUPPLY_WINDOW){
+            for(i=0;i<CAL_SUPPLY_WINDOW-1;++i)v->samples[i]=v->samples[i+1];
+        }
+        v->samples[i]=(uint16_t)__Get(V_BATTERY);
+        v->count=i+1;v->stamp=now;++v->sequence;
+    }
 }
 static void SupplySnapshot(CalWorkspace *w,CalSupplySample *out)
 {
     uint32_t sequence;
     do {
-        sequence=w->supply_sample.sequence;
-        out->mv=w->supply_sample.mv;out->stamp=w->supply_sample.stamp;
-        out->sequence=w->supply_sample.ready?sequence:0;
-    } while(sequence!=w->supply_sample.sequence);
-    out->now=DWT_CYCLES;out->usb=__Get(USB_POWER);
+        unsigned i;
+        sequence=w->supply_sample.sequence;out->restart=w->supply_sample.restart;
+        out->count=w->supply_sample.count;out->stamp=w->supply_sample.stamp;
+        for(i=0;i<out->count;++i)out->samples[i]=w->supply_sample.samples[i];
+    } while(sequence!=w->supply_sample.sequence || out->restart!=w->supply_sample.restart);
+    out->sequence=sequence;out->now=DWT_CYCLES;out->usb=__Get(USB_POWER)!=0;
 }
 #if defined(SCOPE144_HOST_TEST)
 void Calibrat_TestSupplyLatched(CalSupplySample *out)
@@ -557,6 +575,9 @@ void Calibrat(u8 channel)
     CalWorkspace *w=(CalWorkspace *)DataBuf;uint32_t before;unsigned i;
     CalOps ops={w,Capture,Generator,Battery,Save,Progress};CalKeyGate gate={1};CalRefHold hold={0};
     uint32_t preview_time;
+#ifndef SCOPE144_HOST_TEST
+    uint32_t observed_sequence=0,observed_restart=0;
+#endif
     CalStage last_stage;unsigned last_range;int32_t last_reference,last_ppm;unsigned last_error;
     volatile unsigned spin;
     (void)channel;
@@ -570,10 +591,10 @@ void Calibrat(u8 channel)
     w->sweep=Sweep;w->adjust=GenAdjustMode;w->calmode=CalibrateMode;
     w->demcr=DEMCR;w->dwt=DWT_CTRL;w->irq2=TIM2->DIER;w->irq4=TIM4->DIER;
     w->ccer=TIM4->CCER;w->ccmr=TIM4->CCMR1;
-    CalibrateMode=1;TIM2->DIER=0;TIM4->DIER=0;DEMCR|=0x01000000u;DWT_CTRL|=1;
+    TIM2->DIER=0;TIM4->DIER=0;DEMCR|=0x01000000u;DWT_CTRL|=1;
     before=DWT_CYCLES;for(spin=0;spin<64;++spin) { }
     if(before==DWT_CYCLES)goto cleanup;
-    Initialize(w);(*(volatile uint32_t *)0x40013c00u)&=~2u;
+    Initialize(w);(*(volatile uint32_t *)0x40013c00u)&=~2u;CalibrateMode=CALIBRATION_SUPPLY_ACTIVE;
     Generator(w,1);Key_Buffer=0;Render(w,1);
     preview_time=DWT_CYCLES;
     last_stage=w->state.stage;last_range=w->state.range;last_reference=w->state.reference;
@@ -586,6 +607,14 @@ void Calibrat(u8 channel)
         event=CalRefHold_Key(&hold,event,w->state.stage,w->state.range,
             ((physical&K_INDEX_D_STATUS)?1u:0u)|((physical&K_INDEX_I_STATUS)?2u:0u),DWT_CYCLES);
         if(key || pressed)w->preview.phase=0;
+#ifndef SCOPE144_HOST_TEST
+        if(observed_sequence!=w->supply_sample.sequence ||
+           observed_restart!=w->supply_sample.restart){
+            CalSupplySample sample;SupplySnapshot(w,&sample);
+            observed_sequence=sample.sequence;observed_restart=sample.restart;
+            UnifiedCal_SupplyIdle(&w->state,&sample);
+        }
+#endif
         if(event==CAL_CHARGER && w->state.stage==CAL_ERROR && (w->state.error==11 || w->state.error==13) &&
            w->state.capture_path && w->state.retry==CAL_GROUND) {
             DacRepeat(w);Key_Buffer=0;

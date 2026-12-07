@@ -17,6 +17,7 @@
 #include "Scope144.h"
 #include "NativeWindow.h"
 #include "UiCommon.h"
+#include "UnifiedCal.h"
 
 /*******************************************************************************
 Version changes
@@ -63,8 +64,8 @@ APP V2.50 rewrite based on the new FAT12 file system, file read and write proced
 APP V2.51 modify Vmin and Vmax, Vpp measured BUG (Process.c)
 *******************************************************************************/
                                                  
-#define APP_VERSION       "GCCv1.7 V6.6 APP(2.51+SmTech1.8+PMOS69 fixes)"
-#define APP_REVISION      "Revision(V6.6) by Wildcat         "
+#define APP_VERSION       "GCCv1.7 V6.6.1 APP(2.51+SmTech1.8+PMOS69 fixes)"
+#define APP_REVISION      "Revision(V6.6.1) by Wildcat         "
 
 
 #define LINE2  "!PRESS    >    !#!    !?!     !]!    < O >    < O >  !"
@@ -197,6 +198,12 @@ uc16 NoteTimer[3]=    {250, 125, 50};                			//*20ms
 /*******************************************************************************
   main : Main routine.
 *******************************************************************************/
+static int NativeAutoLevel(int min,int max,int ypos,int zero,unsigned gain,unsigned quarter)
+{
+  int32_t delta=CalNative_DeltaQ10(4*min+(max-min)*(int)quarter,4*(ypos-zero),gain);
+  return ypos+(delta+(delta<0?-2048:2048))/4096;
+}
+
 int main(void)
 {
   u16 Tmp;
@@ -217,7 +224,7 @@ int main(void)
     __Display_Str(152, 30, YEL, PRN, "FPGA error");
     while (1){};
   }
-  __Display_Str(32, 50, WHT, PRN, APP_VERSION);
+  __Display_Str(11, 50, WHT, PRN, APP_VERSION);
   __Display_Str(96, 130, WHT, PRN, APP_REVISION);
   {
     u16 family, protocol, implementation;
@@ -434,12 +441,7 @@ ScopeService:
       if(Second != Sec_Cnt) {
         Second = Sec_Cnt;
 
-        if(_Status==RUN && ((__Get(V_BATTERY)>(PrevBatLevel+40))||(__Get(V_BATTERY)<(PrevBatLevel-40)))){	//update with greater than 40Mv change (WAS +/-20Mv)
-          BatLevelCompensation(); 
-          PrevBatLevel=__Get(V_BATTERY);
-          SetOffset(0,_A_Range,_1_posi);				//provides update for Ka3
-          SetOffset(1,_B_Range,_2_posi);
-        } 
+        Process_NativeBattery(__Get(V_BATTERY));
 
         Update_Battery();
 
@@ -629,9 +631,10 @@ ScopeService:
 
 
       if ((Title[TRIGG][SOURCE].Value == TRACK1)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==0))){
-        TmpVT=(((((aT_Min+Ka1[_A_Range])-_1_posi)*Ka2[_A_Range])/1024)+((aT_Max-aT_Min)*(TrgAuto*2)/8))+_1_posi;
+        NativeAnalog analog=Process_NativeAnalog(0);
+        TmpVT=NativeAutoLevel(aT_Min,aT_Max,analog.ypos,analog.zero,analog.gain,TrgAuto)+_1_posi-analog.ypos;
 
-        if ((TmpVT>Vt1Old +5) || (TmpVT<Vt1Old -5) || (AutoTrigIni) ||(AutoSetFlag) ){
+        if (!(Process_NativeIncomplete()&1) && ((TmpVT>Vt1Old +5) || (TmpVT<Vt1Old -5) || (AutoTrigIni) ||(AutoSetFlag) )){
           _Vt1=TmpVT;
           if(Title[TRIGG][SOURCE].Value==4) Update_Trig(0); else Update_Trig(1);
           UpdateMarkLogic();
@@ -640,9 +643,10 @@ ScopeService:
         } 
       }
       if ((Title[TRIGG][SOURCE].Value == TRACK2)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==1))){
-        TmpVT=(((((bT_Min+Kb1[_B_Range])-_2_posi)*Kb2[_B_Range])/1024)+((bT_Max-bT_Min)*(TrgAuto*2)/8))+_2_posi;
+        NativeAnalog analog=Process_NativeAnalog(1);
+        TmpVT=NativeAutoLevel(bT_Min,bT_Max,analog.ypos,analog.zero,analog.gain,TrgAuto)+_2_posi-analog.ypos;
 
-        if ((TmpVT>Vt2Old +5) || (TmpVT<Vt2Old -5) || (AutoTrigIni) ||(AutoSetFlag) ){
+        if (!(Process_NativeIncomplete()&2) && ((TmpVT>Vt2Old +5) || (TmpVT<Vt2Old -5) || (AutoTrigIni) ||(AutoSetFlag) )){
           _Vt2=TmpVT;
           if(Title[TRIGG][SOURCE].Value==4) Update_Trig(0); else Update_Trig(1);
           UpdateMarkLogic();

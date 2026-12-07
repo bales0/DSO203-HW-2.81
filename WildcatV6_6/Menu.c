@@ -13,6 +13,7 @@
 #include "File.h"
 #include "Scope144.h"
 #include "UiCommon.h"
+#include "UnifiedCal.h"
 
 u8 Cnt_InCharge;
 u8 Cnt_Charged;
@@ -363,16 +364,56 @@ void Display_Meter(void)                  // refresh measurements display
 }
 
 
+/* Meter statistics already incorporate presentation inversion. Preserve their
+ * averaging/peak-hold windows and apply calibrated gain even with CalFlag off. */
+static s32 NativeMeterVoltage(u8 item,int min,int max,int zero,int sum,u32 squares,
+                              unsigned count,unsigned gain,u32 scale,unsigned deadband)
+{
+  int64_t delta;
+  unsigned divisor=1;
+  switch(item){
+  case VPP:
+    if(max<min)return 0; /* no extrema published for this meter interval */
+    delta=CalNative_DeltaQ10(max,min,gain);break;
+  case MAX: delta=CalNative_DeltaQ10(max,zero,gain);break;
+  case MIN: delta=CalNative_DeltaQ10(min,zero,gain);break;
+  case VDC:
+    if(!count)return 0;
+    delta=((int64_t)sum-(int64_t)zero*count)*gain;
+    divisor=count;
+    break;
+  default: /* RMS with 1/128 ADC step resolution before applying gain. */
+    if(!count)return 0;
+    delta=(int32_t)(Int_sqrt((uint32_t)((uint64_t)squares*16384/count))*gain/128);
+    break;
+  }
+  if(deadband){
+    int64_t limit=(1024*(int64_t)deadband+512)*divisor;
+    if(delta>-limit && delta<limit)return 0;
+  }
+  return CalNative_Voltage(delta,scale,divisor);
+}
+
+/* A faster sampling clock means less time for the same sample count. */
+static u32 NativePulseTime(u32 ticks,int ppm)
+{
+  if(ppm>=-999 && ppm<=999 && ppm){
+    uint64_t time=(uint64_t)ticks*1000000u/(1000000+ppm);
+    return time>UINT32_MAX?UINT32_MAX:(u32)time;
+  }
+  return ticks;
+}
+
 __attribute__((optimize("Os"))) void Display_Value(u8 i)
 {
   s32 Tmp = 0;
-  s32 Tmp2= 0;
   u32 UTmp=0;
   u16 Kp;
   u32 k, n, m;
   u8  j;
  
-  if((Process144_NativePending() && Meter[i].Item!=VBT) ||
+  if((Meter[i].Item!=VBT && (Process144_NativePending() ||
+      (Meter[i].Track<2 && (Process_NativeIncomplete()&(1u<<Meter[i].Track))))) ||
      (UiCommon_TimeItem(Meter[i].Item) && !Process_TimeAvailable(Meter[i].Track) &&
       !DETflag && !FFTflag && !DownConvertMode && !DownConvertInitiate)) {
     if(DETflag || FFTflag)return;
@@ -392,138 +433,23 @@ if(DETflag)goto CalculateDETvalues;
 if(FFTflag)goto CalculateFFTvalues;
 if((DownConvertInitiate)||(DownConvertMode))goto CalculateDownConvertValues;
 
-  s16 reference_a=Process_NativeYpos(0),reference_b=Process_NativeYpos(1);
-  switch (Meter[i].Item){  
-  case VBT://--------------- calculation and display of battery voltage ---------------
+  switch (Meter[i].Item){
+  case VBT:
     Int2Str(NumStr, __Get(V_BATTERY)*1000, V_UNIT, 3, SIGN,0);
     break;
-  case VPP:
-    if(Meter[i].Track == TRACK1){
-		if(MeterChannelLogic(i,TRACK1)){
-			Tmp=Ga_Max+(InvertA?-Ka1[_A_Range]:Ka1[_A_Range])-reference_a;				
-	                Tmp=Ka2[_A_Range]*Tmp;
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	// Flip bias down when calculating negative values	
-			Tmp2=Ga_Min+(InvertA?-Ka1[_A_Range]:Ka1[_A_Range])-reference_a;	// otherwise neg values end up 1 LSB short after adding +1/2 LSB (+512/1024)
-		        Tmp2=Ka2[_A_Range]*Tmp2; 
-                        if (Tmp2>0)Tmp2+=512; else Tmp2-=512;	 	        
-			Tmp=(Tmp/1024)-(Tmp2/1024);
-			if(Tmp <= MinTresh) Tmp = 0;						
-			Tmp *= Y_Attr[_A_Range].SCALE;
-			if(_1_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    if(Meter[i].Track == TRACK2){
-		if(MeterChannelLogic(i,TRACK2)){
-			Tmp=Gb_Max+(InvertB?-Kb1[_B_Range]:Kb1[_B_Range])-reference_b;
-	                Tmp=Kb2[_B_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	    	
-			Tmp2=Gb_Min+(InvertB?-Kb1[_B_Range]:Kb1[_B_Range])-reference_b;
-	                Tmp2=Kb2[_B_Range]*Tmp2; 
-                        if (Tmp2>0)Tmp2+=512; else Tmp2-=512;	 	        
-			Tmp=(Tmp/1024)-(Tmp2/1024);
-			if(Tmp <= MinTresh) Tmp = 0;						
-			Tmp *= Y_Attr[_B_Range].SCALE;
-			if(_2_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
+  case VPP: case VDC: case RMS: case MAX: case MIN:
+    j=Meter[i].Track;
+    if(j<=TRACK2 && MeterChannelLogic(i,j)){
+      NativeAnalog analog=Process_NativeAnalog(j);
+      u8 item=Meter[i].Item;
+      int min=j?(item==VPP?Gb_Min:GHb_Min):(item==VPP?Ga_Min:GHa_Min);
+      int max=j?(item==VPP?Gb_Max:GHb_Max):(item==VPP?Ga_Max:GHa_Max);
+      Tmp=NativeMeterVoltage(item,min,max,analog.ypos-analog.zero,
+          VxAvg[j],VxSsq[j],NSamples,analog.gain,
+          Y_Attr[analog.range].SCALE*(Title[j][SOURCE].Value>2?10u:1u),MinTresh);
     }
     Int2Str(NumStr, Tmp, V_UNIT, 3, SIGN,0);
     break;
-  case VDC:
-    if(Meter[i].Track == TRACK1){
-		if(MeterChannelLogic(i,TRACK1)){
-			Tmp=((VxAvg[0]/NSamples)+(InvertA?-Ka1[_A_Range]:Ka1[_A_Range])-reference_a);
-	                Tmp=Ka2[_A_Range]*Tmp;   // Add signal level correction factor based on signal zero level rather than bottom of screen, prevents offsets from corrupting value 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_A_Range].SCALE;
-			if(_1_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    if(Meter[i].Track == TRACK2){
-		if(MeterChannelLogic(i,TRACK2)){
-			Tmp=((VxAvg[1]/NSamples)+(InvertB?-Kb1[_B_Range]:Kb1[_B_Range])-reference_b);
-	                Tmp=Kb2[_B_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_B_Range].SCALE;
-			if(_2_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    Int2Str(NumStr, Tmp, V_UNIT, 3, SIGN,0);
-    break;
-  case RMS:
-    if(Meter[i].Track == TRACK1){
-		if(MeterChannelLogic(i,TRACK1)){
-			Tmp = (Ka2[_A_Range]*Int_sqrt(VxSsq[0]/NSamples)+ 512)/1024;     // adding Ka1 here causes error in calc, already factored in in Process...
-			if(Tmp <= MinTresh) Tmp = 0;										
-			Tmp *= Y_Attr[_A_Range].SCALE;
-			if(_1_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    if(Meter[i].Track == TRACK2){
-		if(MeterChannelLogic(i,TRACK2)){
-			Tmp = (Kb2[_B_Range]*Int_sqrt(VxSsq[1]/NSamples)+ 512)/1024; 			
-			if(Tmp <= MinTresh) Tmp = 0;										
-			Tmp *= Y_Attr[_B_Range].SCALE;
-			if(_2_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    Int2Str(NumStr, Tmp, V_UNIT, 3, SIGN,0); //unsign
-    break;
- case MAX:
-    if(Meter[i].Track == TRACK1){
-		if(MeterChannelLogic(i,TRACK1)){
-			Tmp=GHa_Max+(InvertA?-Ka1[_A_Range]:Ka1[_A_Range])-reference_a;
-	                Tmp=Ka2[_A_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_A_Range].SCALE;
-			if(_1_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-	}
-    if(Meter[i].Track == TRACK2){
-		if(MeterChannelLogic(i,TRACK2)){
-			Tmp=GHb_Max+(InvertB?-Kb1[_B_Range]:Kb1[_B_Range])-reference_b;
-         	        Tmp=Kb2[_B_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_B_Range].SCALE;
-			if(_2_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-	
-    Int2Str(NumStr, Tmp, V_UNIT, 3, SIGN,0);
-    break;
-  case MIN:
-    if(Meter[i].Track == TRACK1){
-		if(MeterChannelLogic(i,TRACK1)){
-			Tmp=GHa_Min+(InvertA?-Ka1[_A_Range]:Ka1[_A_Range])-reference_a;
-	            	Tmp=Ka2[_A_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_A_Range].SCALE;
-			if(_1_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    if(Meter[i].Track == TRACK2){
-		if(MeterChannelLogic(i,TRACK2)){
-			Tmp=GHb_Min+(InvertB?-Kb1[_B_Range]:Kb1[_B_Range])-reference_b;
-	            	Tmp=Kb2[_B_Range]*Tmp; 
-                        if (Tmp>0)Tmp+=512; else Tmp-=512;	 	        	
-                        Tmp/=1024;
-			if((Tmp >= -MinTresh)&&(Tmp <= MinTresh)) Tmp = 0;
-			Tmp *= Y_Attr[_B_Range].SCALE;
-			if(_2_source>2)Tmp=Tmp*10;
-		}else Tmp=0;
-    }
-    Int2Str(NumStr, Tmp, V_UNIT, 3, SIGN,0);
-    break;
-
   case FRQ:
     for(j=0;j<4;j++)if(MeterChannelLogic(i,j))UTmp=Sum[j];
 
@@ -639,17 +565,14 @@ if(EnablePaS){							//only update these once per second
     Int2Str(NumStr, Tmp, P_UNIT, 4, UNSIGN,0);
 }
     break;
-  case TL:
-if(EnablePaS){
-    for(j=0;j<4;j++)if(MeterChannelLogic(i,j))UTmp=(UpScale(k*(TxS[j]-PxS[j]),1)+(TxN[j]/2))/TxN[j];
-    CalculateTimeMeters(UTmp,m,n,Kp);
-}
-    break;
-  case TH:
-if(EnablePaS){
-    for(j=0;j<4;j++)if(MeterChannelLogic(i,j))UTmp=(UpScale(k*PxS[j],1)+(TxN[j]/2))/TxN[j];
-    CalculateTimeMeters(UTmp,m,n,Kp);
-}
+  case TL: case TH:
+    if(EnablePaS){
+      for(j=0;j<4;j++)if(MeterChannelLogic(i,j) && TxN[j]){
+        u32 width=Meter[i].Item==TH?PxS[j]:TxS[j]-PxS[j];
+        UTmp=(UpScale(k*width,1)+(TxN[j]/2))/TxN[j];
+      }
+      CalculateTimeMeters(NativePulseTime(UTmp,PPM_Comp),m,n,Kp);
+    }
     break;
 
   }  //end switch

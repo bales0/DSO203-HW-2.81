@@ -70,6 +70,7 @@ u8  Options;				//options flag
 u8  HoldResetFlag=0;		
 s16 Xtend;				//buffer size control
 u8  discard=0;				//pre-signal trace blanking
+static u8 native_hw_threshold[2]; /* the last programmed raw trigger levels */
 s16 TrigSourceEnable=1;			//for alternate triggering, end of cycling, will go to chA
 u32 ReverseBitMask;			
 u32 BitMask;
@@ -81,10 +82,10 @@ u8  ScalingOffset=40;			//centers Ka3 Y-position scaling factor on a step other 
                                         //40= same as y-position alignment offset (Ka1) zero calibration point  
 u16 QStart[2]={0,0};			//quantization error start/stop reference positions	
 u16 QEnd[2]={0,0};
-u8  LastA_Mid=0;			//trigger level points for time meter quantization error calculations
-u8  LastB_Mid=0;
-u8  FirstA_Mid=0;
-u8  FirstB_Mid=0;
+s16 LastA_Mid=0;			//trigger level points for time meter quantization error calculations
+s16 LastB_Mid=0;
+s16 FirstA_Mid=0;
+s16 FirstB_Mid=0;
 u8  SumResetFlag=0;			//resets meter summing function
 u32 UTmp;
 u8  EnablePaS=1;			//controls update speed of PaS and PbS derived calcs (TH, TL, %duty) in large meters
@@ -1057,10 +1058,10 @@ if(FPGAver==0){                                   //do not use with revised FPGA
   PrevSource=_Tr_source; PrevKind=TriggerType;
 
   if(Title[TRIGG][SOURCE].Value == TRACK1){ 
-  __Set(V_THRESHOLD,a); 
+  native_hw_threshold[0]=(u8)a;__Set(V_THRESHOLD,a);
   }
   if(Title[TRIGG][SOURCE].Value == TRACK2){ 
-  __Set(V_THRESHOLD,b); 
+  native_hw_threshold[1]=(u8)b;__Set(V_THRESHOLD,b);
   }
   if((OSBufferLogic())&&((FPGAsubVer==0)||(FPGAosFlag==0))){
       if(_T_base<16) UTmp=(1208-(_X_posi.Value*8))+(StartOffset*8);
@@ -1071,10 +1072,10 @@ if(FPGAver==0){                                   //do not use with revised FPGA
  }else{                                                       //in A&B trigger mode  
   __Set(TRIGG_MODE,  (TrigSourceEnable<< 3)+TriggerType);     //TRIGG_MODE = 
   if(TrigSourceEnable == TRACK1){ 
-  __Set(V_THRESHOLD,a); 
+  native_hw_threshold[0]=(u8)a;__Set(V_THRESHOLD,a);
   }
   if(TrigSourceEnable == TRACK2){ 
-  __Set(V_THRESHOLD,b); 
+  native_hw_threshold[1]=(u8)b;__Set(V_THRESHOLD,b);
   }
  }
   if((Current==7)&&(_Det==2)&&(_Mode!=X_Y)&&(_4_source!=SPEC_A)
@@ -1096,8 +1097,11 @@ void UpdateTLevels(void){
 static u8 native_buffer_pending;
 /* Positions belong to the stored record, not to the later HOLD key press.
  * No sample buffer or calibration coefficient is modified by presentation. */
-static s16 native_command_y[2],native_record_y[2],native_delta_y[2];
-static u8 native_y_valid,native_record_offset[2];
+static s16 native_command_y[2],native_delta_y[2];
+static NativeAnalog native_record[2];
+static u8 native_record_threshold[2];
+static u8 native_y_valid,native_fifo_restart,native_incomplete;
+unsigned Process_NativeIncomplete(void) { return native_incomplete; }
 static u8 native_clip[2],native_clip_work[2],native_clip_good,native_clip_mask;
 static u16 native_clip_count;
 /* ADC rail flags are taken only from actual raw writes, never LCD pixels.
@@ -1139,22 +1143,34 @@ static void NativeClipPublish(unsigned available)
         if(native_clip[ch]!=value){native_clip[ch]=value;Title[ch][SOURCE].Flag|=UPDAT;}
     }
 }
+static NativeAnalog NativeLiveAnalog(unsigned channel)
+{
+    NativeAnalog a;
+    a.range=(u8)Title[channel][RANGE].Value;
+    if(a.range>=8)a.range=0;
+    a.ypos=Title[channel][POSI].Value;a.offset=ADCoffset;
+    a.zero=channel?Kb1[a.range]:Ka1[a.range];
+    a.gain=channel?Kb2[a.range]:Ka2[a.range];
+    if(!a.gain)a.gain=1024;
+    return a;
+}
+NativeAnalog Process_NativeAnalog(unsigned channel)
+{
+    if(channel>1)channel=0;
+    if(!CalibrateMode && (native_y_valid&(1u<<channel)))return native_record[channel];
+    return NativeLiveAnalog(channel);
+}
 int Process_NativeYpos(unsigned channel)
-{
-    if(channel>1)return 0;
-    return _Status!=RUN && !CalibrateMode && (native_y_valid&(1u<<channel)) ?
-        native_record_y[channel]:Title[channel][POSI].Value;
-}
+{ return Process_NativeAnalog(channel).ypos; }
 int Process_NativeOffset(unsigned channel)
-{
-    return channel<2 && _Status!=RUN && !CalibrateMode && (native_y_valid&(1u<<channel)) ?
-        native_record_offset[channel]:ADCoffset;
-}
+{ return Process_NativeAnalog(channel).offset; }
 void Process_NativeLoaded(void)
 {
     unsigned i;
-    native_record_y[0]=_1_posi;native_record_y[1]=_2_posi;native_y_valid=3;
-    native_record_offset[0]=native_record_offset[1]=ADCoffset;
+    native_record[0]=NativeLiveAnalog(0);native_record[1]=NativeLiveAnalog(1);native_y_valid=3;
+    native_incomplete=0;
+    native_record_threshold[0]=native_hw_threshold[0];
+    native_record_threshold[1]=native_hw_threshold[1];
     native_clip_count=0;
     /* OS BUF embeds auxiliary arrays in upper bytes: raw minima are no
      * longer all intact. Alternate BUF retains stale shared status bits.
@@ -1165,13 +1181,16 @@ void Process_NativeLoaded(void)
 }
 static void NativeRecordY(unsigned channel)
 {
-    native_record_y[channel]=native_command_y[channel];native_record_offset[channel]=ADCoffset;native_y_valid|=1u<<channel;
+    native_record[channel]=NativeLiveAnalog(channel);
+    native_record[channel].ypos=native_command_y[channel];
+    native_record_threshold[channel]=native_hw_threshold[channel];
+    native_y_valid|=1u<<channel;
 }
 void Process144_ReleaseBuffer(void)
 {
     NativeWindow_Reset();
     RMSdata[0][698]=RMSdata[1][698]=0;
-    native_y_valid=0;native_clip_count=0;NativeClipPublish(0);native_delta_y[0]=native_delta_y[1]=0;
+    native_y_valid=native_incomplete=0;native_clip_count=0;NativeClipPublish(0);native_delta_y[0]=native_delta_y[1]=0;
     native_buffer_pending=1;JumpCnt=CountUnread=0;BufferRestore=0;
 }
 int Process144_NativePending(void) { return native_buffer_pending && !BufferRestore; }
@@ -1207,12 +1226,21 @@ static unsigned NativeTimeDemand(void)
 }
 int Process_TimeAvailable(unsigned channel)
 { return channel<4 && (native_time_demand&(1u<<channel)); }
+/* Both endpoints and the programmed threshold are in raw ADC codes. The
+ * distance ratio is the same for rising and falling edges. */
+static int NativeTriggerShift(int previous,int next,int threshold,unsigned step)
+{
+    int span=next-previous,tail=next-threshold;
+    if(span<0){span=-span;tail=-tail;}
+    if(!step || !span || tail<0 || tail>span)return 0;
+    return -((tail*102400/(span*(int32_t)step)+50)/100);
+}
 void Process(void)
 { 
-  s16 i, j = 0, k, V[8] = {0},a,b, n = 0,OsA=0,OsB=0,OsA_=0,OsB_=0;
-  s16 IValueA, IValueB, IVT1, IVT2;
+  s16 i, j = 0, k, V[8] = {0}, n = 0,OsA=0,OsB=0,OsA_=0,OsB_=0;
   s32 Tmp=0;
-  u8  Ch[4], C_D=0;
+  s16 Ch[2];
+  u8 C_D=0;
   s8  Sa = 2, Sb = 2, Sc = 2, Sd = 2;     // time status
   u16 Ta, Tb, Tc, Td;                     // pulse width count
   u16 Pa, Pb, Pc, Pd;			  // holds + side transition of wave for PaS
@@ -1228,7 +1256,9 @@ void Process(void)
   s16  BWavCenter;
   s32  X=0,Y=0;
   s16 view_origin;
-  int native_offset_a=Process_NativeOffset(0),native_offset_b=Process_NativeOffset(1);
+  NativeAnalog analog_a,analog_b;
+  int native_offset_a,native_offset_b;
+  unsigned trace_gain_a,trace_gain_b;
 
   if(native_buffer_pending) {
     /* HOLD must never interpret the released interlace/calibration workspace
@@ -1270,11 +1300,8 @@ void Process(void)
   Posi_4F3 = _4_posi - FileBuff[ 1197];
   Posi_4F4 = _4_posi - FileBuff[1597];
 
-  native_delta_y[0]=_1_posi-Process_NativeYpos(0);
-  native_delta_y[1]=_2_posi-Process_NativeYpos(1);
-  A_Posi   = _1_posi-native_delta_y[0]-Ka1[_A_Range];
-  B_Posi   = _2_posi-native_delta_y[1]-Kb1[_B_Range];
-  
+  /* The first actual FIFO write can replace either channel's metadata.
+   * Read it after that write, also on the HOLD path without a transfer. */
   a_Max=-0x7FFF;a_Min=0x7FFF;          //in case max is negative or min is positive (as with DC voltages)	
   b_Max=-0x7FFF;b_Min=0x7FFF;          //originally would initiate @i=0 but with init @i=4 could transfer in slow mode before init
 
@@ -1368,6 +1395,7 @@ void Process(void)
 
     if(_Mode==X_Y){if(Title[6][3].Value<16)Title[6][3].Value=16;BufferSize=Title[6][3].Value*16;}
     bag_max_buf = get_bag_max_buf();
+    if(!bag_max_buf)return;
 
     if(AutoSetFlag==0){
       if(Title[T_VERNIE][T1].Value==0)start=0;			// lock out time cursors from restricting measurements if
@@ -1380,15 +1408,15 @@ void Process(void)
 
     if (CurDefTime==0){			
       NSamples=(bag_max_buf-4);			//count starts @ i=4 to eliminate noise on some ranges			
-      a_Avg=NSamples/2;
-      b_Avg=NSamples/2;
+      a_Avg=0;
+      b_Avg=0;
     }else{
        if (finish>start){
          NSamples=(finish-start);
          if (NSamples>1){
 	    NSamples--;
-            a_Avg=NSamples/2;
-            b_Avg=NSamples/2;
+            a_Avg=0;
+            b_Avg=0;
          }else{
           a_Avg=A_Posi;
           b_Avg=B_Posi;
@@ -1399,7 +1427,7 @@ void Process(void)
         b_Avg=B_Posi;
        }
     }  
-    a_Ssq=b_Ssq=NSamples/2;
+    a_Ssq=b_Ssq=0;
     if((_4_source==15)||(_4_source==13))Normal=100; else Normal=80;                //normalize FFT levels
 
     if ((exitflag==1)&&(JumpCnt!=0)) exitflag=0;      // leave exitflag on at beginning of frame so if complete frame is done, allow freerun 
@@ -1451,16 +1479,16 @@ void Process(void)
       FastMode=0;
     }
 
-      V[A]=(DataBuf[i]&0xFF)-native_offset_a;
-      if(V[A]>=0)Ch[A]=V[A];else Ch[A]=0;
-      if(V[A]<-15)V[A]=-15;
+      if(!i){
+        analog_a=Process_NativeAnalog(0);analog_b=Process_NativeAnalog(1);
+        native_offset_a=analog_a.offset;native_offset_b=analog_b.offset;
+        trace_gain_a=CalFlag?analog_a.gain:1024;trace_gain_b=CalFlag?analog_b.gain:1024;
+        native_delta_y[0]=_1_posi-analog_a.ypos;native_delta_y[1]=_2_posi-analog_b.ypos;
+        A_Posi=analog_a.ypos-analog_a.zero;B_Posi=analog_b.ypos-analog_b.zero;
+      }
 
-      V[B]=((DataBuf[i]>>8)&0xFF)-native_offset_b;
-      if(V[B]>=0)Ch[B]=V[B];else Ch[B]=0;
-      if(V[B]<-15)V[B]=-15;
-
-      IValueA=V[A];      
-      IValueB=V[B];
+      Ch[A]=V[A]=(int)(DataBuf[i]&0xFF)-native_offset_a;
+      Ch[B]=V[B]=(int)((DataBuf[i]>>8)&0xFF)-native_offset_b;
 
       if(OsBufferLogicFlag||OsChartFlag){
         if((OSAvg)&&(!OsChartFlag)){
@@ -1473,71 +1501,26 @@ void Process(void)
           OsB=(((DataBuf[i]>>24)&0xFF)-native_offset_b);   
         } 
 
-        if((RMSdata[0][i]-native_offset_a)>=0)Ch[A]=(RMSdata[0][i]-native_offset_a);else Ch[A]=0;  //2 lines take the place of commented above
-        if((RMSdata[1][i]-native_offset_b)>=0)Ch[B]=(RMSdata[1][i]-native_offset_b);else Ch[B]=0;
-
-        if(OsA<-15)OsA=-15;
-        if(OsB<-15)OsB=-15;
+        Ch[A]=RMSdata[0][i]-native_offset_a;
+        Ch[B]=RMSdata[1][i]-native_offset_b;
       }
 
       if(InvertA){
-        V[A]-=A_Posi;
-        V[A]=-V[A];
-        V[A]+=A_Posi;
+        Ch[A]=2*A_Posi-Ch[A];
+        V[A]=2*A_Posi-V[A];
         if(OsBufferLogicFlag||OsChartFlag){
-          if((OSAvg)&&(!OsChartFlag)){
-            OsA=V[A];  
-          }else{
-            OsA-=A_Posi;                                  
-            OsA=-OsA;
-            OsA+=A_Posi;
-            Tmp=OsA;
-            OsA=V[A];
-            V[A]=Tmp;
-          }
-
-          Ch[A]-=A_Posi;
-          Ch[A]=-Ch[A];                                 //<< would be ok here << could use this for both averaging and OS modes...(?)
-          Ch[A]+=A_Posi;                                //takes the place of commented lines above 
-
-          if(OsA<-15)OsA=-15;
-        }else{
-          if(V[A]>=0)Ch[A]=V[A];else Ch[A]=0;
-        } 
-        if(V[A]<-15)V[A]=-15;
+          Tmp=2*A_Posi-OsA;
+          OsA=V[A]; V[A]=Tmp;
+        }
       }
-
       if(InvertB){
-        V[B]-=B_Posi;
-        V[B]=-V[B];
-        V[B]+=B_Posi;
+        Ch[B]=2*B_Posi-Ch[B];
+        V[B]=2*B_Posi-V[B];
         if(OsBufferLogicFlag||OsChartFlag){
-          if((OSAvg)&&(!OsChartFlag)){
-            OsB=V[B];
-          }else{
-            OsB-=B_Posi;
-            OsB=-OsB;
-            OsB+=B_Posi;
-            Tmp=OsB;
-            OsB=V[B];
-            V[B]=Tmp;
-          }
-
-          Ch[B]-=B_Posi;                                 //as for ch A
-          Ch[B]=-Ch[B];
-          Ch[B]+=B_Posi;
-
-          if(OsB<-15)OsB=-15;
-        }else{
-          if(V[B]>=0)Ch[B]=V[B];else Ch[B]=0;
-        } 
-        if(V[B]<-15)V[B]=-15;
+          Tmp=2*B_Posi-OsB;
+          OsB=V[B]; V[B]=Tmp;
+        }
       }
-
-      if(OsA>255)OsA=255;
-      if(OsB>255)OsB=255;
-      if(V[A]>255)V[A]=255;
-      if(V[B]>255)V[B]=255;
 
         if(OsBufferLogicFlag){
 	  if(i == 4) {								// used for auto trigger and time measurements in OS modes
@@ -1573,20 +1556,18 @@ void Process(void)
 		if (((_4_source==SPEC_A)&&(_2_source))||(_4_source==13)||(_4_source==12)){
                   if(OsBufferLogicFlag){
                     Tmp=OsFFTData[1][i-WindowPosition]-native_offset_b;
-                    if(Tmp<-15)Tmp=-15;
-                    fr[i-WindowPosition]=(((Tmp-(B_Posi+Kb1[_B_Range]))*Window[i-WindowPosition])/Normal)<<(2+FFTGain); 
+                    fr[i-WindowPosition]=(((Tmp-B_Posi)*Window[i-WindowPosition])/Normal)<<(2+FFTGain);
                   }else{
-                    fr[i-WindowPosition]=(((V[B]-(B_Posi+Kb1[_B_Range]))*Window[i-WindowPosition])/Normal)<<(2+FFTGain);  			     
+                    fr[i-WindowPosition]=(((V[B]-B_Posi)*Window[i-WindowPosition])/Normal)<<(2+FFTGain);
                   }
                 }     
 
                 if (((_4_source==SPEC_A)&&(_1_source))||(_4_source>13) ){
                   if(OsBufferLogicFlag){
                     Tmp=OsFFTData[0][i-WindowPosition]-native_offset_a;
-                    if(Tmp<-15)Tmp=-15;
-                    fr[i-WindowPosition]=(((Tmp-(A_Posi+Ka1[_A_Range]))*Window[i-WindowPosition])/Normal)<<(2+FFTGain); 
+                    fr[i-WindowPosition]=(((Tmp-A_Posi)*Window[i-WindowPosition])/Normal)<<(2+FFTGain);
                   }else{
-                    fr[i-WindowPosition]=(((V[A]-(A_Posi+Ka1[_A_Range]))*Window[i-WindowPosition])/Normal)<<(2+FFTGain);
+                    fr[i-WindowPosition]=(((V[A]-A_Posi)*Window[i-WindowPosition])/Normal)<<(2+FFTGain);
                   }
                 }
 
@@ -1639,7 +1620,6 @@ void Process(void)
             Tmp=-Tmp;
             Tmp+=A_Posi;
           } 
-          if(Tmp<-15)Tmp=-15;
           a_Avg +=Tmp;
 
           Tmp=OsFFTData[1][i]-native_offset_b;
@@ -1648,7 +1628,6 @@ void Process(void)
             Tmp=-Tmp;
             Tmp+=B_Posi;
           } 
-          if(Tmp<-15)Tmp=-15;
           b_Avg += Tmp;                                     
 
         }else{               
@@ -1809,29 +1788,18 @@ void Process(void)
    
     if((JComp)&&(!OsBufferLogicFlag)){  
       if((i==TriggerPosition)&&(_T_base > 16)&&(_Mode!=SCAN)&&(__Get(FIFO_START)!=0)){                          //analog channels
-        if(InvertA)IVT1=((-(_Vt1-_1_posi))+_1_posi);else IVT1=_Vt1;
-        if(InvertB)IVT2=((-(_Vt2-_2_posi))+_2_posi);else IVT2=_Vt2;
-        if((Title[7][1].Value==1)||(Title[7][1].Value==3)||(Title[7][1].Value==4)||(Title[7][1].Value==5)){	//positive transitions
-          if ((Title[7][0].Value==0)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==0))){										//select trigger channel
-            b=CalNative_Correct(IValueA,A_Posi,Ka1[_A_Range],Ka2[_A_Range])-IVT1;
-            a=IVT1-CalNative_Correct((int)(DataBuf[TriggerPosition-1]&255)-native_offset_a,A_Posi,Ka1[_A_Range],Ka2[_A_Range]);        
-          }else if((Title[7][0].Value==1)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==1))){
-            b=CalNative_Correct(IValueB,B_Posi,Kb1[_B_Range],Kb2[_B_Range])-IVT2;
-	    a=IVT2-CalNative_Correct((int)((DataBuf[TriggerPosition-1]>>8)&255)-native_offset_b,B_Posi,Kb1[_B_Range],Kb2[_B_Range]);        
-          }else goto bypasscalculate;
-        }else{													//negative transitions
-          if ((Title[7][0].Value==0)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==0))){										
-            b=IVT1-CalNative_Correct(IValueA,A_Posi,Ka1[_A_Range],Ka2[_A_Range]);
-	    a=CalNative_Correct((int)(DataBuf[TriggerPosition-1]&255)-native_offset_a,A_Posi,Ka1[_A_Range],Ka2[_A_Range])-IVT1;        
-          }else if((Title[7][0].Value==1)||((Title[TRIGG][SOURCE].Value==4)&&(TrigSourceEnable==1))){
-            b=IVT2-CalNative_Correct(IValueB,B_Posi,Kb1[_B_Range],Kb2[_B_Range]);
-	    a=CalNative_Correct((int)((DataBuf[TriggerPosition-1]>>8)&255)-native_offset_b,B_Posi,Kb1[_B_Range],Kb2[_B_Range])-IVT2;        
-          }else goto bypasscalculate; 
+        unsigned source=_Tr_source==4?(unsigned)TrigSourceEnable:(unsigned)_Tr_source;
+        if(source==TRACK1){
+          int threshold=native_record_threshold[0];
+          Shift=NativeTriggerShift(DataBuf[i-1]&255,DataBuf[i]&255,threshold,TempKp1);
+        }else if(source==TRACK2){
+          int threshold=native_record_threshold[1];
+          Shift=NativeTriggerShift((DataBuf[i-1]>>8)&255,(DataBuf[i]>>8)&255,threshold,TempKp1);
         }
-        Shift=-((((b*102400)/((a+b)*TempKp1))+50)/100);		//calculate jitter from analog channels
+
       }
 
-bypasscalculate:								   //digital channels		
+        /* Digital trigger jitter keeps its original path. */
 
      if ((i==155)&&(_T_base > 16)&&(_Mode!=SCAN)&&(__Get(FIFO_START)!=0)){	   //calculate jitter position if trig from dig channels
         if((Title[7][1].Value==1)||(Title[7][1].Value==3)||(Title[7][1].Value==4)||(Title[7][1].Value==5)){	//positive transitions
@@ -1861,24 +1829,12 @@ bypasscalculate:								   //digital channels
       if(i >= k){                          // pointer to reach the specified window position
 					   // Use V[x] loaded above rather than unsigned Ch[x], prevents clipping.
 
-	  if (CalFlag>0) {
-
-            V[A]=CalNative_Correct(V[A],A_Posi,InvertA?-Ka1[_A_Range]:Ka1[_A_Range],Ka2[_A_Range]);
-            V[B]=CalNative_Correct(V[B],B_Posi,InvertB?-Kb1[_B_Range]:Kb1[_B_Range],Kb2[_B_Range]);
-            if(OsBufferLogicFlag||OsChartFlag) {
-              OsA=CalNative_Correct(OsA,A_Posi,InvertA?-Ka1[_A_Range]:Ka1[_A_Range],Ka2[_A_Range]);
-              OsB=CalNative_Correct(OsB,B_Posi,InvertB?-Kb1[_B_Range]:Kb1[_B_Range],Kb2[_B_Range]);
-            }
-	  }else{											    
-            V[A]  = Ka1[_A_Range]+V[A];                     // gain correction switched off
-            V[B]  = Kb1[_B_Range]+V[B];
-            if(OsBufferLogicFlag||OsChartFlag){
-              OsA+=Ka1[_A_Range];     
-              OsB+=Kb1[_B_Range];     
-            }
+          V[A]=CalNative_Correct(V[A],A_Posi+analog_a.zero,analog_a.zero,trace_gain_a);
+          V[B]=CalNative_Correct(V[B],B_Posi+analog_b.zero,analog_b.zero,trace_gain_b);
+          if(OsBufferLogicFlag||OsChartFlag) {
+            OsA=CalNative_Correct(OsA,A_Posi+analog_a.zero,analog_a.zero,trace_gain_a);
+            OsB=CalNative_Correct(OsB,B_Posi+analog_b.zero,analog_b.zero,trace_gain_b);
           }
-          if(OsA<0)OsA=0;             
-          if(OsB<0)OsB=0;             
 
       if((Title[TRACK1][COUPLE].Value==2)&&(_1_source)){                                 //filter=40
         if(i>=(Filter+28)){
@@ -1886,8 +1842,8 @@ bypasscalculate:								   //digital channels
           for(h=(i-Filter);h<i;h++){           
             Tmp=(DataBuf[h] & 0xFF )-native_offset_a;                 //retrieve each of Filter number of samples           
             if(Tmp<0)Tmp=0;                                  
-            Tmp=Tmp+Ka1[_A_Range]-(A_Posi+Ka1[_A_Range]);
-            Tmp=(Ka2[_A_Range]*Tmp)/1024;
+            Tmp=Tmp+analog_a.zero-(A_Posi+analog_a.zero);
+            Tmp=(analog_a.gain*Tmp)/1024;
             if(Tmp<0)Tmp=-Tmp;                                  //detect
             if(_Kind==4){
               Tmp=((Tmp*225)+50)/100;                             
@@ -1909,8 +1865,8 @@ bypasscalculate:								   //digital channels
           for(h=(i-Filter);h<i;h++){           
             Tmp=((DataBuf[h] >> 8) & 0xFF)-native_offset_b;                            
             if(Tmp<0)Tmp=0;                                  
-            Tmp=Tmp+Kb1[_B_Range]-(B_Posi+Kb1[_B_Range]);
-            Tmp=(Kb2[_B_Range]*Tmp)/1024;
+            Tmp=Tmp+analog_b.zero-(B_Posi+analog_b.zero);
+            Tmp=(analog_b.gain*Tmp)/1024;
             if(Tmp<0)Tmp=-Tmp;              
             if(_Kind==4){
               Tmp=((Tmp*225)+50)/100;                             
@@ -1969,24 +1925,24 @@ bypasscalculate:								   //digital channels
 
                       if(Title[V_VERNIE][V1].Value<200){	//lock out if at extreme top
 			h=a_Max-A_Posi;
-	                h = (((Ka2[_A_Range]*h)+512)/1024);
+	                h = CalNative_RoundQ10(CalNative_DeltaQ10(h,0,analog_a.gain));
                         h=h+_1_posi;	 	        	
                         if((h>Title[V_VERNIE][V1].Value)&&(Title[0][0].Value!=0)&&(Title[V_VERNIE][2].Value==0)) Beeper(500);
 
 			h=b_Max-B_Posi;
-	                h = (((Kb2[_B_Range]*h)+512)/1024);
+	                h = CalNative_RoundQ10(CalNative_DeltaQ10(h,0,analog_b.gain));
                         h=h+_2_posi;	 	        	
                         if((h>Title[V_VERNIE][V1].Value)&&(Title[1][0].Value!=0)&&(Title[V_VERNIE][2].Value==1))Beeper(500);
                       }
 
                       if(Title[V_VERNIE][V2].Value>0){	//lock out if at extreme bottom
 			h=a_Min-A_Posi;
-	                h = (((Ka2[_A_Range]*h)+512)/1024);
+	                h = CalNative_RoundQ10(CalNative_DeltaQ10(h,0,analog_a.gain));
                         h=h+_1_posi;	 	        	
                         if((h<Title[V_VERNIE][V2].Value)&&(Title[0][0].Value!=0)&&(Title[V_VERNIE][2].Value==0))Beeper(500);
 
 			h=b_Min-B_Posi;
-	                h = (((Kb2[_B_Range]*h)+512)/1024);
+	                h = CalNative_RoundQ10(CalNative_DeltaQ10(h,0,analog_b.gain));
                         h=h+_2_posi;	 	        	
                         if((h<Title[V_VERNIE][V2].Value)&&(Title[1][0].Value!=0)&&(Title[V_VERNIE][2].Value==1))Beeper(500);
                       }
@@ -2000,27 +1956,27 @@ bypasscalculate:								   //digital channels
 	if((CurDefTime>0)&&(AutoSetFlag==0)){  		           //allow V cursors to adjust time meters trigger level
   	  h=AWavCenter;
           Tmp=h; 
-          h=(((Ka2[_A_Range]*(h-A_Posi))+512)/1024)+_1_posi;
+          h=(CalNative_RoundQ10(CalNative_DeltaQ10(h,A_Posi,analog_a.gain)))+_1_posi;
           if(Title[V_VERNIE][V1].Value<h){
-            AWavCenter-=(((1024*(h-Title[V_VERNIE][V1].Value))+((512*Ka2[_A_Range])/1024))/Ka2[_A_Range]);
+            AWavCenter-=(((1024*(h-Title[V_VERNIE][V1].Value))+((512*analog_a.gain)/1024))/analog_a.gain);
             if(Title[V_VERNIE][V2].Value>Title[V_VERNIE][V1].Value){
-              Tmp+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*Ka2[_A_Range])/1024))/Ka2[_A_Range]);
+              Tmp+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*analog_a.gain)/1024))/analog_a.gain);
               AWavCenter=Tmp; 
             }
           }else if(Title[V_VERNIE][V2].Value>h){
-            AWavCenter+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*Ka2[_A_Range])/1024))/Ka2[_A_Range]);
+            AWavCenter+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*analog_a.gain)/1024))/analog_a.gain);
           } 
   	  h=BWavCenter;
           Tmp=h; 
-          h=(((Kb2[_B_Range]*(h-B_Posi))+512)/1024)+_2_posi;
+          h=(CalNative_RoundQ10(CalNative_DeltaQ10(h,B_Posi,analog_b.gain)))+_2_posi;
           if(Title[V_VERNIE][V1].Value<h){
-            BWavCenter-=(((1024*(h-Title[V_VERNIE][V1].Value))+((512*Kb2[_B_Range])/1024))/Kb2[_B_Range]);
+            BWavCenter-=(((1024*(h-Title[V_VERNIE][V1].Value))+((512*analog_b.gain)/1024))/analog_b.gain);
             if(Title[V_VERNIE][V2].Value>Title[V_VERNIE][V1].Value){
-              Tmp+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*Kb2[_B_Range])/1024))/Kb2[_B_Range]);
+              Tmp+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*analog_b.gain)/1024))/analog_b.gain);
               BWavCenter=Tmp;
             }
           }else if(Title[V_VERNIE][V2].Value>h){
-            BWavCenter+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*Kb2[_B_Range])/1024))/Kb2[_B_Range]);
+            BWavCenter+=(((1024*(Title[V_VERNIE][V2].Value-h))+((512*analog_b.gain)/1024))/analog_b.gain);
           }
         }
         a_Mid_H = TimeCalcHyst +AWavCenter;
@@ -2071,17 +2027,17 @@ bypasscalculate:								   //digital channels
         WaitForTrigFlag=0;				
       }
 
-        if(a_Max>Ga_Max)Ga_Max=a_Max;		//update peak from all frames into Gx_Max,Min
-        if(b_Max>Gb_Max)Gb_Max=b_Max;
-        if(a_Min<Ga_Min)Ga_Min=a_Min;
-        if(b_Min<Gb_Min)Gb_Min=b_Min;
+        if(!(native_incomplete&1) && a_Max>Ga_Max)Ga_Max=a_Max;		//update peak from all frames into Gx_Max,Min
+        if(!(native_incomplete&2) && b_Max>Gb_Max)Gb_Max=b_Max;
+        if(!(native_incomplete&1) && a_Min<Ga_Min)Ga_Min=a_Min;
+        if(!(native_incomplete&2) && b_Min<Gb_Min)Gb_Min=b_Min;
 
         if((Options&4)==4){ 			//if in hold mode, transfer to GHx_xxx since Gx gets reset every read or frame interval
-          if(a_Max>GHa_Max)GHa_Max=a_Max;else if(HoldResetFlag&1)GHa_Max=a_Max;		//if max is negative, establish start point
-          if(b_Max>GHb_Max)GHb_Max=b_Max;else if(HoldResetFlag&2)GHb_Max=b_Max;
-          if(a_Min<GHa_Min)GHa_Min=a_Min;else if(HoldResetFlag&1)GHa_Min=a_Min;		//if min is positive, start
-          if(b_Min<GHb_Min)GHb_Min=b_Min;else if(HoldResetFlag&2)GHb_Min=b_Min;
-          HoldResetFlag=0;
+          if(!(native_incomplete&1) && (a_Max>GHa_Max || (HoldResetFlag&1)))GHa_Max=a_Max;		//if max is negative, establish start point
+          if(!(native_incomplete&2) && (b_Max>GHb_Max || (HoldResetFlag&2)))GHb_Max=b_Max;
+          if(!(native_incomplete&1) && (a_Min<GHa_Min || (HoldResetFlag&1)))GHa_Min=a_Min;		//if min is positive, start
+          if(!(native_incomplete&2) && (b_Min<GHb_Min || (HoldResetFlag&2)))GHb_Min=b_Min;
+          HoldResetFlag&=native_incomplete;
         }else{					//if not in hold mode
           GHa_Max=Ga_Max;
           GHb_Max=Gb_Max;
@@ -2096,7 +2052,7 @@ bypasscalculate:								   //digital channels
            UTmp= (1000000000/TaS)*TaN;			//Calculate frequency using data from last frame
            UTmp-=QError(0,QStart[0],QEnd[0],UTmp);	//Adjust for any possible quantization error compensation
            }
-	   Average(0);					//Include all previous data transfers and average
+	   if(!(native_incomplete&1))Average(0);					//Include all previous data transfers and average
     }
     if((_2_source != HIDE)||(_4_source==12)||(_4_source==13)||((Title[TRIGG][SOURCE].Value==1)&&(EnableMeterCalc))){          
            UTmp=0;
@@ -2104,7 +2060,7 @@ bypasscalculate:								   //digital channels
            UTmp= (1000000000/TbS)*TbN;		
            UTmp-=QError(1,QStart[1],QEnd[1],UTmp);	
            }
-	   Average(1);
+	   if(!(native_incomplete&2))Average(1);
     } 	
     if(_3_source == CH_C && (native_time_demand&4u)){         
            UTmp= TcS && TcN?(1000000000/TcS)*TcN:0;		
@@ -2706,27 +2662,13 @@ void cleardatabuf(u8 service)   //Clears/replaces n samples in DataBuf
  u16 i;
 
   NativeWindow_Reset();
-  native_y_valid=0;native_clip_count=0;NativeClipPublish(0);native_delta_y[0]=native_delta_y[1]=0;
+  if(service>=2)native_y_valid=native_incomplete=0;
+  native_clip_count=0;NativeClipPublish(0);native_delta_y[0]=native_delta_y[1]=0;
   sample <<= 8;
 
   if(((OsBufferLogicFlag)&&(!OSAvg))||(OsChartFlag)){
     sample|=((u32)(A_Posi+ADCoffset)<<16);
     sample|=((u32)(B_Posi+ADCoffset)<<24);
-  }
-
-  if(service==0){                                            //clear ch A
-    sample=(A_Posi+ADCoffset); 		
-    for (i=0; i<bag_max_buf; i++){
-      DataBuf[i]&=0xFFFFFF00;      
-      DataBuf[i]|=sample;
-    }
-  }
-
-  if(service==1){                                            //clear ch B
-    for (i=0; i<bag_max_buf; i++){
-      DataBuf[i]&=0xFFFF00FF;      
-      DataBuf[i]|=sample;
-    }
   }
 
   if(service==2){                                            //clear ch A & B 
@@ -2753,6 +2695,13 @@ void TransferFIFO(s16 i,u8 service){
   u8 native_good=1;
   u32 Transfer=0;
   u8  OSFactor=8;
+
+  if(!i && native_fifo_restart){
+    TmpA=TmpB=0;Counter=0;loA=loB=255;hiA=hiB=0;
+    ChartSampleCounter=0;native_pair_good=0;native_sum_good=1;
+    if(ChartLogic() && !ChartMode)loA=loB=0;
+    native_fifo_restart=0;
+  }
 
 	    if((service)&&(!ChartLogic())){                                      
               DataBuf[i] &= ReverseBitMask;                                     //preserve previous data on alternate channel
@@ -2883,9 +2832,13 @@ void TransferFIFO(s16 i,u8 service){
             }//if (service && !chartlogic),else   (service= A&B mode)
             if(!ChartLogic() && (service || !OsBufferLogicFlag || OsTransferCompleteFlag))
               NativeRecordSample((unsigned)i,native_good && !(Transfer&0x00100000u));
-            if((i==0 || native_y_valid!=3) && (!OsBufferLogicFlag || OsTransferCompleteFlag)) {
-              if(!service || TrigSourceEnable==0)NativeRecordY(0);
-              if(!service || TrigSourceEnable==1)NativeRecordY(1);
+            if(service || (!(OsBufferLogicFlag || ChartLogic()) || OsTransferCompleteFlag)) {
+              unsigned channels=service?1u<<TrigSourceEnable:3u;
+              if(i==0){
+                if(channels&1)NativeRecordY(0);
+                if(channels&2)NativeRecordY(1);
+              }
+              if(native_incomplete && i+1>=bag_max_buf)native_incomplete&=(u8)~channels;
             }
             if(!service && !ChartLogic() && (!OsBufferLogicFlag || OsTransferCompleteFlag))
               NativeWindow_Written((unsigned)i,NativeViewFormat(),native_good && !(Transfer&0x00100000u));
@@ -2915,35 +2868,74 @@ s32 temp;
       if(channel==0)UiCommon_AnalogSet(CH_A_OFFSET, temp); else UiCommon_AnalogSet(CH_B_OFFSET, temp);
 }
 
-void BatLevelCompensation(void){
-u8 i;unsigned profiles;
- if(CalibrateMode || _Status!=RUN)return;								//make sure both sets are available or don't use
-
- if((HiBatLevel[0]>LoBatLevel[0])&&(VDiff[0]>0)&&(LoBatLevel[0]>2800)&&(LoBatLevel[0]<5200)&&(HiBatLevel[0]>2800)&&(HiBatLevel[0]<5200)){  	         		
-  for(i=0;i<10;i++){
-    profiles=Scope144_NativeProfiles(i);
-    Ka1[i]=profiles==1?LKa1[i]:profiles==2?HKa1[i]:InterpolateS8(0,LKa1[i],HKa1[i]);
-    Ka2[i]=profiles==1?LKa2[i]:profiles==2?HKa2[i]:InterpolateU16(0,LKa2[i],HKa2[i]);
-    Ka3[i]=profiles==1?LKa3[i]:profiles==2?HKa3[i]:InterpolateS8(0,LKa3[i],HKa3[i]);
-  }
- }
-
- if((HiBatLevel[1]>LoBatLevel[1])&&(VDiff[1]>0)&&(LoBatLevel[1]>2800)&&(LoBatLevel[1]<5200)&&(HiBatLevel[1]>2800)&&(HiBatLevel[1]<5200)){	         		
-  for(i=0;i<10;i++){
-    profiles=Scope144_NativeProfiles(i);
-    Kb1[i]=profiles==1?LKb1[i]:profiles==2?HKb1[i]:InterpolateS8(1,LKb1[i],HKb1[i]);
-    Kb2[i]=profiles==1?LKb2[i]:profiles==2?HKb2[i]:InterpolateU16(1,LKb2[i],HKb2[i]);
-    Kb3[i]=profiles==1?LKb3[i]:profiles==2?HKb3[i]:InterpolateS8(1,LKb3[i],HKb3[i]);
-  }
- } 
+/* A native bank is identified by its own persisted voltage and calibrated
+ * gain. An absent/invalid bank leaves the current native values available. */
+static int NativeBlend(int low,int high,unsigned lo,unsigned hi,unsigned mv)
+{
+    if(!hi)return low;
+    if(!lo)return high;
+    if(lo<=hi)return CalNative_Interpolate(low,high,lo,hi,mv);
+    return CalNative_Interpolate(high,low,hi,lo,mv);
 }
-
-
-s8 InterpolateS8(u8 Ch, s8 L8,s8 H8){
-  return (s8)CalNative_Interpolate(L8,H8,LoBatLevel[Ch],HiBatLevel[Ch],__Get(V_BATTERY));
+static int NativeProfile(u32 mv)
+{
+    unsigned ch,r,changed=0;
+    for(ch=0;ch<2;++ch){
+        s8 *zero=ch?Kb1:Ka1,*diff=ch?Kb3:Ka3;
+        u16 *gain=ch?Kb2:Ka2;
+        const s8 *lz=ch?LKb1:LKa1,*hz=ch?HKb1:HKa1;
+        const s8 *ld=ch?LKb3:LKa3,*hd=ch?HKb3:HKa3;
+        const u16 *lg=ch?LKb2:LKa2,*hg=ch?HKb2:HKa2;
+        unsigned lo=LoBatLevel[ch],hi=HiBatLevel[ch];
+        if(lo<2800 || lo>5200)lo=0;
+        if(hi<2800 || hi>5200)hi=0;
+        for(r=0;r<8;++r){
+            unsigned a=lg[r]>=512 && lg[r]<=2048?lo:0;
+            unsigned b=hg[r]>=512 && hg[r]<=2048?hi:0;
+            int z,g,d;
+            if(!a && !b)continue;
+            z=NativeBlend(lz[r],hz[r],a,b,mv);
+            g=NativeBlend(lg[r],hg[r],a,b,mv);
+            d=NativeBlend(ld[r],hd[r],a,b,mv);
+            if((r==(unsigned)Title[ch][RANGE].Value) &&
+               (zero[r]!=z || gain[r]!=g || diff[r]!=d))changed=1;
+            zero[r]=(s8)z;gain[r]=(u16)g;diff[r]=(s8)d;
+        }
+    }
+    return changed;
 }
-u16 InterpolateU16(u8 Ch, u16 L16,u16 H16){
-  return (u16)CalNative_Interpolate(L16,H16,LoBatLevel[Ch],HiBatLevel[Ch],__Get(V_BATTERY));
+void BatLevelCompensation(void)
+{
+    if(!CalibrateMode && _Status==RUN){
+        PrevBatLevel=(u16)__Get(V_BATTERY);
+        NativeProfile(PrevBatLevel);
+    }
+}
+void Process_NativeBattery(u32 mv)
+{
+    if(_Status!=RUN || CalibrateMode || HoldOnNext || mv<2800 || mv>5200 ||
+       (mv<=PrevBatLevel+40u && mv+40u>=PrevBatLevel))return;
+    PrevBatLevel=(u16)mv;
+    if(!NativeProfile(mv))return;
+
+    /* No second waveform buffer: end the FIFO epoch before consuming any
+     * sample. Discard its old tail, keeping both channel zeros defined. */
+    SetOffset(0,_A_Range,_1_posi);SetOffset(1,_B_Range,_2_posi);
+    Update_Trig(_Tr_source==4?0:2);
+    if(_Mode==SCAN){
+        __Set(TRIGG_MODE,_T_base>11?UNCONDITION:3);
+        if(_T_base<=11)__Set(V_THRESHOLD,255);
+    }
+    __Set(FIFO_CLR,W_PTR);
+    JumpCnt=CountUnread=0;BailoutFlag=0;OsTransferCompleteFlag=0;
+    A_Posi=_1_posi-Ka1[_A_Range];B_Posi=_2_posi-Kb1[_B_Range];
+    cleardatabuf(3);
+    native_fifo_restart=1;
+    native_incomplete=(_1_source?1:0)|(_2_source?2:0);
+    if(OsBufferLogicFlag || OsChartFlag)InitiateOSBuffers();
+    EnablePaS=1;ResetSum();ClearHold(3);
+    ClearTrackBuff(0);
+    Wait_Cnt=Wait[_T_base];
 }
 
 s32 QError(u8 Ch, u16 Start, u16 End, u32 Utmp){	
@@ -2952,6 +2944,7 @@ s32 b,ab,tmp=0;
 
      b=(QParam(Ch,Start,1)*(QParam(Ch,End,0)+QParam(Ch,End,1)))-(QParam(Ch,End,1)*(QParam(Ch,Start,0)+QParam(Ch,Start,1)));
      ab=(QParam(Ch,Start,0)+QParam(Ch,Start,1))*(QParam(Ch,End,0)+QParam(Ch,End,1));
+     if(ab<=0)return 0;
      tmp=Utmp/ab;
      tmp=tmp*b;
      if(Ch==0)tmp=tmp/TaS; else tmp=tmp/TbS;
@@ -2960,7 +2953,7 @@ s32 b,ab,tmp=0;
 }
 
 s16 QParam(u8 Ch, u16 Position,u8 service){	
-u8 a[2],b[2];int offset=Process_NativeOffset(Ch);
+s16 a[2],b[2];int offset=Process_NativeOffset(Ch);
 
           if(OsBufferLogicFlag){
             b[Ch]=RMSdata[Ch][Position]-offset;
@@ -3130,7 +3123,7 @@ u8 Ch;
         VxAvg[0]=A_Posi*NSamples;
         VxAvg[1]=B_Posi*NSamples;
         for(Ch=0;Ch<2;Ch++){ 
-          VxSsq[Ch]=NSamples/2;
+          VxSsq[Ch]=0;
           VNAvg[Ch]=0; 
           ClearMinMax(Ch+1);
         }

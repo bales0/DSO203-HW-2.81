@@ -13,7 +13,11 @@
 #include "UnifiedCal.h"
 #include "UiCommon.h"
 static unsigned uart_owner,last_ui_status;
-static unsigned supply_tick_test,supply_fault,supply_panel;
+static unsigned supply_tick_test,supply_fault,supply_panel,tick_mv=3700;
+static uint64_t supply_now;
+static uint32_t supply_sequence;
+static unsigned supply_count;
+static uint16_t supply_window[CAL_SUPPLY_WINDOW];
 void Calibrat_TestSupplyLatched(CalSupplySample *);
 unsigned Calibrat_TestWorkspaceBytes(void);
 extern void * __stdcall VirtualAlloc(void *,unsigned long,unsigned long,unsigned long);
@@ -26,6 +30,7 @@ static uint32_t tick_override;static int32_t reference_trace[128];static unsigne
 static char last_row[80];
 void Test_NormalSetOffset(u8,u8,s16);
 void Test_NormalBattery(void);
+u16 PrevBatLevel;
 static unsigned normal_writes,normal_commands[2];
 void UiCommon_AnalogSet(unsigned char object,uint32_t value){if(object<2)normal_commands[object]=value;++normal_writes;}
 static unsigned table_pixels,headings,dc_errors;
@@ -59,7 +64,7 @@ uint32_t Scope144_Crc(const void *data,uint32_t count)
 {CHECK(data==(void *)0x0805c800u && count==135096);return SCOPE144_IMAGE_CRC;}
 u32 __Get(u8 object)
 {
-    if(object==V_BATTERY){if(supply_tick_test)(*(volatile uint32_t *)0x40013c00u)&=~2u;return 3700;}
+    if(object==V_BATTERY){if(supply_tick_test)(*(volatile uint32_t *)0x40013c00u)&=~2u;return tick_mv;}
     if(object==KEY_STATUS) {
         preview_rendering=0;++polls;CHECK(polls<10000);Twink^=1;Blink=BLINK;
         if(pos<nscript){Key_Buffer=(u8)script[pos].key;
@@ -276,9 +281,19 @@ int WildcatCalibration_PreviewDetailed(CalPreview *p,unsigned r,unsigned a,unsig
 }
 int Calibrat_TestSupplySample(CalSupplySample *v)
 {
-    static uint32_t now;now+=7200000u;
-    v->now=now;v->sequence=now/72000000u+1;v->stamp=(now/72000000u)*72000000u;
-    v->mv=supply_fault==1?2799:supply_fault==3 && captures?3499:3700;
+    unsigned next,i;
+    supply_now+=7200000u;next=supply_now/72000000u+1;
+    if(next!=supply_sequence){
+        if(supply_count==CAL_SUPPLY_WINDOW){
+            for(i=0;i<CAL_SUPPLY_WINDOW-1;++i)supply_window[i]=supply_window[i+1];
+            --supply_count;
+        }
+        supply_window[supply_count++]=supply_fault==1?2799:supply_fault==3 && captures?3499:3700;
+        supply_sequence=next;
+    }
+    v->now=supply_now;v->sequence=supply_sequence;v->stamp=(supply_now/72000000u)*72000000u;
+    v->count=supply_count;v->restart=0;
+    memcpy(v->samples,supply_window,supply_count*sizeof(v->samples[0]));
     v->usb=supply_fault==2 && captures;return 1;
 }
 void WildcatCalibration_Diagnostics(CalCaptureStats *stats)
@@ -297,7 +312,8 @@ static void Push(unsigned key,unsigned pressed){CHECK(nscript<1024);script[nscri
 static void Press(unsigned key){Push(key,0);Push(0,0);}
 static void Init(int with144)
 {
-    unsigned i;supply_fault=supply_panel=0;live_check=live_captures=screen_clears=0;tick_override=reference_count=0;polls=nscript=pos=captures=writes=failed_save=fail_capture=reference_lines=clock_enables=0;
+    unsigned i;supply_now=supply_sequence=supply_count=0;tick_mv=3700;
+    supply_fault=supply_panel=0;live_check=live_captures=screen_clears=0;tick_override=reference_count=0;polls=nscript=pos=captures=writes=failed_save=fail_capture=reference_lines=clock_enables=0;
     table_pixels=headings=dc_errors=offset_errors=clock_panels=highlight_ppm=diagnostic_lines=progress_lines=save_lines=0;fail_dc=unstable_offset=capture_status=flat_b=0;
     dac_fault=dac_94_count=dac_lines=dac_live=dac_record=0;
     normal_ref_mask=normal_ref_point=normal_ref_calls=normal_ref_flags=normal_zero_fault=normal_zero_limit=panel_kind=0;
@@ -453,16 +469,32 @@ int main(void)
     CHECK(captures==5 && writes==0 && Ka1[0]==4);CleanupChecks();
     /* Actual EOC adapter: duplicate polls cannot mint a new conversion. */
     {CalSupplySample before,after;Init(1);supply_tick_test=1;
-     (*(volatile uint32_t *)0x40013c00u)=2;Calibrat_SupplyTick();Calibrat_TestSupplyLatched(&before);
-     CHECK(before.sequence==1 && before.mv==3700);
+     /* Normal sets 1 before calling Calibrat; only the ready workspace
+      * can receive completed conversions. */
+     CalibrateMode=1;(*(volatile uint32_t *)0x40013c00u)=2;
+     Calibrat_SupplyTick();Calibrat_TestSupplyLatched(&before);
+     CHECK(!before.count && !before.sequence);
+     CalibrateMode=2;Calibrat_SupplyTick();Calibrat_TestSupplyLatched(&before);
+     CHECK(before.sequence==1 && before.count==1 && before.samples[0]==3700);
      Calibrat_SupplyTick();Calibrat_TestSupplyLatched(&after);
      CHECK(after.sequence==before.sequence && after.stamp==before.stamp);
-     tick_override=108000001u;Calibrat_SupplyTick();tick_override=0;Calibrat_TestSupplyLatched(&after);
-     CHECK(!after.sequence); /* sticky stale, even after a complete DWT wrap */
+     for(i=1;i<=6;++i){
+         tick_mv=3700+i;(*(volatile uint32_t *)0x40013c00u)=2;Calibrat_SupplyTick();
+     }
+     Calibrat_TestSupplyLatched(&before);
+     CHECK(before.sequence==7 && before.count==5);
+     for(i=0;i<5;++i)CHECK(before.samples[i]==3702+i);
+     tick_override=CAL_SUPPLY_AGE+1u;Calibrat_SupplyTick();tick_override=0;Calibrat_TestSupplyLatched(&after);
+     CHECK(!after.count && after.restart==before.restart+1); /* sticky stale after DWT wrap */
      tick_override=UINT32_MAX-144001u;Calibrat_SupplyTick();tick_override=0;Calibrat_TestSupplyLatched(&after);
-     CHECK(!after.sequence);
+     CHECK(!after.count);
      (*(volatile uint32_t *)0x40013c00u)=2;Calibrat_SupplyTick();Calibrat_TestSupplyLatched(&after);
-     CHECK(after.sequence==2 && after.stamp!=before.stamp);supply_tick_test=0;
+     CHECK(after.sequence==8 && after.count==1 && after.stamp!=before.stamp);
+     tick_override=CAL_SUPPLY_AGE+1u;
+     (*(volatile uint32_t *)0x40013c00u)=2;Calibrat_SupplyTick();
+     tick_override=0;Calibrat_TestSupplyLatched(&after);
+     CHECK(after.sequence==9 && after.count==1 && after.restart==before.restart+2);
+     CalibrateMode=0;supply_tick_test=0;
     }
     for(i=1;i<=3;++i) {
         Init(1);supply_fault=i;Press(KEY2);Press(KEY2);Press(KEY4);Calibrat(TRACK1);
@@ -550,14 +582,25 @@ int main(void)
         CHECK(!writes && Ka1[0]==4 && Ka2[0]==1177);CleanupChecks();
     }
     {
-        Scope144Bank b={0};Scope144Cal c;unsigned old;
-        Init(1);CalibrateMode=0;CHECK(Scope144_CalibrateMeans(80*1024,88*1024,155*1024,160*1024,1000000,&c));
-        c.adc_offset=54;c.dac_anchor=79u|(79u<<8);c.dac_window=64u|(157u<<8)|(64u<<16)|(157u<<24);
-        b.range[0]=c;b.battery[0]=3200;Scope144_NativeBank(&b);
+        unsigned old;
+        Init(1);CalibrateMode=0;_State.Value=RUN;Scope144_NativeBank(0);
         LKa1[0]=-5;LKa2[0]=1024;LKa3[0]=0;HKa1[0]=-15;HKa2[0]=1536;HKa3[0]=64;
+        LoBatLevel[0]=3200;HiBatLevel[0]=0;
         Test_NormalBattery();CHECK(Ka1[0]==-5 && Ka2[0]==1024 && Ka3[0]==0);
-        b.high[0]=c;b.high[0].dac_anchor=78u|(78u<<8)|(64u<<16)|(64u<<24);b.battery[1]=4300;
-        Scope144_NativeBank(&b);Test_NormalBattery();CHECK(Ka1[0]==-10 && Ka2[0]==1257 && Ka3[0]==29);
+        HiBatLevel[0]=4300;
+        Test_NormalBattery();CHECK(Ka1[0]==-10 && Ka2[0]==1257 && Ka3[0]==29);
+        LoBatLevel[0]=4300;HiBatLevel[0]=3200;
+        Test_NormalBattery();CHECK(Ka1[0]==-10 && Ka2[0]==1303 && Ka3[0]==35);
+        LoBatLevel[0]=HiBatLevel[0]=3700;
+        Test_NormalBattery();CHECK(Ka1[0]==-5 && Ka2[0]==1024);
+        LoBatLevel[0]=2800;HiBatLevel[0]=5200;
+        Test_NormalBattery();CHECK(Ka2[0]==1216);
+        LoBatLevel[0]=2799;HiBatLevel[0]=5201;Ka2[0]=1333;
+        Test_NormalBattery();CHECK(Ka2[0]==1333);
+        HiBatLevel[0]=5200;HKa2[0]=0;
+        Test_NormalBattery();CHECK(Ka2[0]==1333);
+        HKa2[0]=1536;Test_NormalBattery();CHECK(Ka2[0]==1536);
+        LoBatLevel[0]=3200;HiBatLevel[0]=4300;Test_NormalBattery();
         _State.Value=RUN;_1_posi=190;normal_writes=0;Test_NormalSetOffset(0,0,190);
         CHECK(normal_writes==1 && normal_commands[0]<=200 && normal_commands[0]>157 && _1_posi<190);
         old=normal_writes;_State.Value=HOLD;Test_NormalSetOffset(0,0,10);CHECK(normal_writes==old);

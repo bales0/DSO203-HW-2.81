@@ -13,6 +13,7 @@
 #include "NativeWindow.h"
 #include "Interrupt.h"
 #include "UiCommon.h"
+#include "UnifiedCal.h"
 
 /* The project SYS exports AlterBIOS at this fixed, versioned ABI. */
 static int File_UsesAlterBios(void)
@@ -468,7 +469,7 @@ u8 Save_Buf(u8 FileNum)
   u16 pCluster[3];
   u32 pDirAddr[1];
 
-  if(Process144_NativePending())return VER_ERR;
+  if(Process144_NativePending() || Process_NativeIncomplete())return VER_ERR;
 
     if ((Current==9)&&(_Det==3)){
       for(i=0;i<8;i++)Filename[i]=SelectedFileName[i];
@@ -512,16 +513,20 @@ u8 Save_Buf(u8 FileNum)
   for(i=0; i<4; i++){                     // save each corresponding value in the display menu
     *p++ = Title[i][0].Value;
     *p++ = Title[i][1].Value;
-    *p++ = Title[i][2].Value;
-    *p++ = i<2?Process_NativeYpos(i):Title[i][3].Value;
+    if(i<2){
+      NativeAnalog analog=Process_NativeAnalog(i);
+      *p++=analog.range;*p++=analog.ypos;
+    }else{
+      *p++=Title[i][2].Value;*p++=Title[i][3].Value;
+    }
   }
   *p++ = Title[6][0].Value;
   *p++ = Title[6][1].Value;
 
-  *p++ = 0x00FF & Ka1[_A_Range];
-  *p++ = Ka2[_A_Range];
-  *p++ = 0x00FF & Kb1[_B_Range];
-  *p++ = Kb2[_B_Range];
+  for(i=0;i<2;++i){
+    NativeAnalog analog=Process_NativeAnalog(i);
+    *p++=(u8)analog.zero;*p++=analog.gain;
+  }
   *p++ = OSBuffer;
   *p++ = FlagFrameMode;
   *p++ = OSAvg;
@@ -951,18 +956,12 @@ u8 CSVdataModeLogic(void){
 }
 
 s32 CSVdata(u8 Ch,u8 Inv,u16 i,u8 data){
-u8 range=Title[Ch][RANGE].Value;
-s32 temp;
-s8 *p1[2];u16 *p2[2];
-(void)i;
-p1[0]=Ka1;p1[1]=Kb1;p2[0]=Ka2;p2[1]=Kb2;
-
-    p1[Ch]+=range;temp=*p1[Ch]+((data-Process_NativeOffset(Ch))-Process_NativeYpos(Ch));                  
-    p2[Ch]+=range;if(CalFlag>0)temp=(*p2[Ch]*temp)/1024;
-    temp*= Y_Attr[range].SCALE;
-    if(Title[Ch][SOURCE].Value>2)temp*=10;
-    if(Inv)temp=-temp;
-    return temp;
+  NativeAnalog analog=Process_NativeAnalog(Ch);
+  int zero=analog.offset+analog.ypos-analog.zero;
+  unsigned gain=CalFlag?analog.gain:1024;
+  int32_t delta=CalNative_DeltaQ10(data,zero,gain);
+  (void)i;
+  return CalNative_Voltage(Inv?-delta:delta,Y_Attr[analog.range].SCALE*(Title[Ch][SOURCE].Value>2?10u:1u),1);
 }
 
 /*******************************************************************************
@@ -983,7 +982,7 @@ u8 Save_Csv(u8 FileNum)
   u16 pCluster[3];
   u32 pDirAddr[1];
 
-  if(Process144_NativePending())return VER_ERR;
+  if(Process144_NativePending() || Process_NativeIncomplete())return VER_ERR;
 
     if ((Current==9)&&(_Det==3)){
       for(i=0;i<8;i++)Filename[i]=SelectedFileName[i];
@@ -1014,14 +1013,14 @@ u8 Save_Csv(u8 FileNum)
 
     if(CSVdataModeLogic()){
       memcpy(&SecBuff[k],Offset,4);k+=4;
-      u8ToDec3(Val,Title[i][POSI].Value,0);
+      u8ToDec3(Val,i<2?Process_NativeYpos(i):Title[i][POSI].Value,0);
       memcpy(&SecBuff[k],Val,3);k+=3;
     } 
     if(i<2){ 
       if(CSVdataModeLogic()){
         memcpy(&SecBuff[k],DigSampling[i],7);k+=7;
-        if(Title[i][0].Value>2){memcpy(&SecBuff[k],AmplitudeX10Steps[Title[i][RANGE].Value],6);k+=6;}
-        else {memcpy(&SecBuff[k],AmplitudeSteps[Title[i][RANGE].Value],6);k+=6;}
+        if(Title[i][0].Value>2){memcpy(&SecBuff[k],AmplitudeX10Steps[Process_NativeAnalog(i).range],6);k+=6;}
+        else {memcpy(&SecBuff[k],AmplitudeSteps[Process_NativeAnalog(i).range],6);k+=6;}
       }else if((OSBufferLogic())||((ChartLogic())&&(ChartMode))){
         memcpy(&SecBuff[k],OSsampling[i],13);k+=13;
       }else{
@@ -1106,10 +1105,12 @@ u8 Save_Csv(u8 FileNum)
 //============================================DATA===========================================
                                                                                     //CH A
     if(CSVdataModeLogic()){                                                           //direct buffer value copy mode w/digital ch's 
-      temp=Ka1[_A_Range]+((Ka2[_A_Range]*((DataBuf[i] & 0xff)-Process_NativeOffset(0)))+512)/1024;
-      u8ToDec3(Num[0],temp,0);
-      temp = Kb1[_B_Range]+((Kb2[_B_Range]*(((DataBuf[i] & 0xff00)>>8)-Process_NativeOffset(1)))+512)/1024;
-      u8ToDec3(Num[1],temp,0);
+      for(j=0;j<2;++j){
+        NativeAnalog analog=Process_NativeAnalog(j);
+        int raw=(DataBuf[i]>>(8*j))&255u;
+        temp=analog.zero+(analog.gain*(raw-analog.offset)+512)/1024;
+        u8ToDec3(Num[j],temp,0);
+      }
       temp=Title[TRACK3][POSI].Value;
       if((DataBuf[i]&0x010000)!=0)temp+=20;
       u8ToDec3(Num[2],temp,0);
